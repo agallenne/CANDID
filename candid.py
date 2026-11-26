@@ -35,8 +35,23 @@ import random
 
 
 import multiprocessing
+try:
+    # -- see https://stackoverflow.com/questions/64174552
+    multiprocessing.set_start_method('spawn')
+except:
+    pass
+
 import os
 import sys
+
+from astropy import wcs ### Alex
+import matplotlib.ticker as mtick ### Alex
+from matplotlib.ticker import MultipleLocator, FormatStrFormatter ### Alex
+
+# import progressbar
+import matplotlib.cm as cm
+
+import pandas as pd ### Alex 
 
 #__version__ = '0.1 | 2014/11/25'
 #__version__ = '0.2 | 2015/01/07'  # big clean
@@ -50,7 +65,7 @@ import sys
 #__version__ = '0.10 | 2015/08/14' # adding LD coef and coding CP in iCP
 #__version__ = '0.11 | 2015/09/03' # changing detection limits to 99% and Mag instead of %
 #__version__ = '0.12 | 2015/09/17' # takes list of files; bestFit cannot be out rmin/rmax
-#__version__ = '0.13 | 2015/09/30' # fixed some bugs in list on minima for fitMap
+#__version__ = '0.13 | 2015/09/30' # fixed some bugs in list on minima for 
 #__version__ = '0.14 | 2015/09/30' # fixed some BIG bugs in fixed diameter option
 #__version__ = '0.15 | 2015/10/02' # np.nanmean instead of np.mean in _chi2func
 #__version__ = '0.16 | 2015/10/22' # weave to accelerate the binary visibility!
@@ -62,30 +77,65 @@ import sys
 #__version__ = '0.20 | 2016/06/14' # adding numpy (default, slow)/weave selection, bug fixes
 #__version__ = '0.21 | 2016/11/22' # some cleaning
 #__version__ = '0.22 | 2017/02/23' # bug corrected in smearing computation
+# __version__ = '0.22 | 2017/05/30' # adding new features, such as the choice of nsigma for the detection limit ### Alex
+# __version__ = '0.22 | 2017/06/01' # adding new features, saving detection limit map in fits file ### Alex
+# __version__ = '0.22 | 2017/06/26' # adding other features, print mean MJD and telescope array ### Alex
 #__version__ = '0.23 | 2017/11/08' # minor bugs corrected in plots
 #__version__ = '0.3.1 | 2018/02/04'# Cython acceleration
+# __version__ = '0.3.1 | 2018/04/04' # Alex changes
 #__version__ = '1.0 | 2018/11/08'  # Converted to Python3
 #__version__ = '1.0.1 | 2019/01/18'# implement curve_fit to include correlated errors
-__version__ = '1.0.2 | 2019/03/01'# many tweaks in the plots; x>0 fit only for only v2; implement history
+#__version__ = '1.0.2 | 2019/03/01' # many tweaks in the plots; x>0 fit only for only v2; implement history
+#__version__ = '1.0.2.1 | 2021/06/16' # many new features added: saving the nsigma mam in a fits file, error ellise from the bootstrap are provided,
+                                   # possibility to plot more than 1 best detection, possibility to select a wavelength range (not in GUI yet)
+#__version__ = '1.0.3 | 2020/10/27'# corrected over-estimation of smearing
+#__version__ = '1.0.4 | 2021/03/02' # bug with bootstraping
+# __version__ = '1.0.5 | 2021/04/26' # bug in nSigma! not bad in practice
+# __version__ = '1.0.5.1 | 2021/12/02' # Adding |V| as an observable
+#__version__ = '1.0.6 | 2022/01/21' # tweaking default step, rmin and rmax 
+#__version__ = '1.0.7 | 2022/08/16' # avoid reprint in multiprocessing
+# __version__ = '1.0.7.1 | 2022/12/01' # Possibility to fit a region not centered on 0
+__version__ = '1.1 | 2026/11/25' # Adding correlation matrix with selectable correlation rho based on a first-order autoregressive model.
 
-
-print("""
-========================== This is CANDID ==============================
-[C]ompanion [A]nalysis and [N]on-[D]etection in [I]nterferometric [D]ata
-                  https://github.com/amerand/CANDID
-========================================================================
-""")
-print(' version:', __version__)
 
 # -- some general parameters:
-CONFIG = {'color map':'cubehelix', # color map used
+CONFIG = {'color map':'cubehelix_r', # color map used
           'chi2 scale' : 'auto', # can be log
           'long exec warning': 300, # in seconds
-          'suptitle':True, # display over head title
+          'suptitle':False, # display over head title
           'progress bar': True,
           'Ncores': None, # default is to use N-1 Cores
           'Nsmear': 3,
           }
+
+
+def _spectralCovariance(errors, rho=0.0): ## Alex
+    """
+    Covariance matrix for one spectrum.
+
+    Parameters
+    ----------
+    errors : array
+        Uncertainties of individual spectral channels.
+    rho : float
+        Correlation coefficient between adjacent channels.
+        rho=0 reproduces independent errors.
+
+    Returns
+    -------
+    C : ndarray
+        Spectral covariance matrix.
+    """
+    errors = np.asarray(errors, dtype=float)
+    n = len(errors)
+
+    if not (-1.0 < rho < 1.0):
+        raise ValueError("rho must be between -1 and 1")
+
+    indices = np.arange(n)
+    R = rho ** np.abs(indices[:, None] - indices[None, :])
+    return np.outer(errors, errors) * R
+
 
 # -- units of the parameters
 def paramUnits(s):
@@ -95,7 +145,8 @@ def paramUnits(s):
         if s.startswith('f_') or s.startswith('fres_'):
             return '% primary'
         units = {'x':'mas', 'y':'mas', 'f':'% primary', 'diam*':'mas',
-                'diamc':'mas', 'alpha*': 'none', 'fres':'% primary'}
+                'diamc':'mas', 'alpha*': 'none', 'fres':'% primary',
+                'bs': 'none'}
         if s in units:
             return units[s]
         else:
@@ -107,7 +158,15 @@ def variables():
         print("  CONFIG['%s']"%k, CONFIG[k])
     return
 
-variables()
+if __name__=='__main__':
+    print("""
+    ========================== This is CANDID ==============================
+    [C]ompanion [A]nalysis and [N]on-[D]etection in [I]nterferometric [D]ata
+                    https://github.com/amerand/CANDID
+    ========================================================================
+    """)
+    print(' version:', __version__)
+    variables()
 
 __warningDwavel = True
 
@@ -207,10 +266,22 @@ def _VbinSlow(uv, param):
         fg = 0.0
         phig = 0.0
 
-    dl = np.linspace(-0.5,0.5, CONFIG['Nsmear'])
+    #dl = np.linspace(-0.5,0.5, CONFIG['Nsmear'])
 
     if CONFIG['Nsmear']<2:
         dl = np.array([0.])
+        Tr = np.array([1.0])
+    elif CONFIG['Nsmear']==3:
+        # -- original implementation, with top-hat transmission (slow and a little innacurate)
+        dl = np.linspace(-0.5, 0.5, CONFIG['Nsmear'])
+        Tr = np.ones(CONFIG['Nsmear'])
+    else: # -- gaussian
+        tsigma = 1/2.355 # FWHM of 1
+        #tsigma /=  0.57282 # FWH Maximum -> FWH Flux,
+        # -- takes most of the Gaussian transmission
+        dl = np.linspace(-0.8, 0.8, CONFIG['Nsmear'])
+        Tr = np.exp(-dl**2/(2*tsigma**2))
+    Tr /= np.sum(Tr)
 
     if np.isscalar(param['wavel'] ):
         wl = param['wavel']+dl*param['dwavel']
@@ -222,15 +293,15 @@ def _VbinSlow(uv, param):
         else:
             phig = phig[:,None]/wl[None,:]
             tmp += fg*Vg[:,None]*np.exp(-1j*phig)
-        res = (Vstar[:,None] + tmp)/(1.0 + f + fres + fg)
-        res = res.mean(axis=1)
+        tmp *= Tr[None,:]
+        # -- compute smearing
+        res = (Vstar + tmp.sum(axis=1))/(1.0 + f + fres + fg)
     else:
         # -- assumes u, v, and wavel are 2D
         wl = param['wavel'][:,:,None] + dl[None,None,:]*param['dwavel']
         phi = 2*np.pi*c*(uv[0][:,:,None]*param['x']+uv[1][:,:,None]*param['y'])/wl
-
         if not np.isscalar(Vcomp):
-            Vcomp = Vcomp[:,:,None]*(1.+0*wl)
+            Vcomp = Vcomp[:,:,None]
         tmp = f*Vcomp*np.exp(-1j*phi)
         if not np.isscalar(phig):
             phig = phig[:,:,None]/wl
@@ -239,12 +310,14 @@ def _VbinSlow(uv, param):
         if not np.isscalar(Vg):
             Vg = Vg[:,:,None]/(1+0*wl)
         tmp += fg*Vg*np.exp(-1j*phig)
-        res = (Vstar + tmp.mean(axis=2))/(1.0 + f + fres + fg)
+        tmp *= Tr[None,None,:]
+        # -- mean to compute smearing
+        res = (Vstar + tmp.sum(axis=2))/(1.0 + f + fres + fg)
     return res
 
 try:
     # -- Using Cython visibility function
-    import cyvis
+    import cyvis_
     def _VbinCy(uv, p):
         N = np.size(uv[0])
         if not 'diam*' in p.keys():
@@ -280,15 +353,17 @@ try:
 
         cyvis.cyVbin(len(Vr), Vr, Vi, uv[0].flatten(), uv[1].flatten(),
                      wavel, dwavel, CONFIG['Nsmear'],
-                     p['x'], p['y'], min(p['f'], 100), fres,
+                     p['x'], p['y'], min(p['f'], 105), fres,   ### Alex
                      diam, diamc)
         return np.reshape(Vr+1j*Vi, uv[0].shape)
     _Vbin = _VbinCy
-    print('Using Cython visibilities computation (Faster than Numpy)')
+    if __name__=='__main__':
+        print('Using Cython visibilities computation (Faster than Numpy)') ### Alex
 except:
     # -- Using Numpy visibility function
     _Vbin = _VbinSlow
-    print('Using Numpy visibilities computation (Slower than Cython)')
+    if __name__=='__main__':
+        print('Using Numpy visibilities computation (Slower than Cython)')
 
 def _V2binSlow(uv, param):
     """
@@ -305,7 +380,7 @@ def _V2binSlow(uv, param):
     - fres: fully resolved flux, in fraction of primary flux
     """
     if 'f' in param.keys():
-        param['f'] = min(np.abs(param['f']),100)
+        param['f'] = min(np.abs(param['f']),105)   ### Alex
     return np.abs(_Vbin(uv, param))**2
 
 def _T3binSlow(uv, param):
@@ -323,7 +398,7 @@ def _T3binSlow(uv, param):
     - fres: unresolved flux, in fraction of primary flux
     """
     if 'f' in param.keys():
-       param['f'] = min(np.abs(param['f']),100)
+       param['f'] = min(np.abs(param['f']),105)   ### Alex
     return _Vbin((uv[0], uv[1]), param)*\
            _Vbin((uv[2], uv[3]), param)*\
            np.conj(_Vbin((uv[0]+uv[2], uv[1]+uv[3]), param))
@@ -425,8 +500,6 @@ def _V2binFast(uv, param):
     else:
         fres = 0.0
 
-    #print(diam, x, y, f, wavel, dwavel)
-    #print(u.shape, v.shape, wavel.shape, vr.shape)
     Nsmear = CONFIG['Nsmear']
     print('#'*12, f, diam, '#'*12)
     code = u"""
@@ -716,7 +789,8 @@ def _modelObservables(obs, param, flattened=True):
     --> will force the contrast ratio to be positive!
 
     Observations are entered as:
-    obs = [('v2;ins', u, v, wavel, ...),
+    obs = [('|v|;ins', u, v, wavel, ...),
+           ('v2;ins', u, v, wavel, ...),
            ('cp;ins', u1, v1, u2, v2, wavel, ...),
            ('t3;ins', u1, v1, u2, v2, wavel, ...)]
     each tuple can be longer, the '...' part will be ignored
@@ -750,6 +824,10 @@ def _modelObservables(obs, param, flattened=True):
             tmp['wavel'] = o[3]
             tmp['dwavel'] = dwavel
             res[i] = _V2binSlow([o[1], o[2]], tmp)
+        elif o[0].split(';')[0]=='|v|':
+            tmp['wavel'] = o[3]
+            tmp['dwavel'] = dwavel
+            res[i] = np.abs(_VbinSlow([o[1], o[2]], tmp))          
         elif o[0].split(';')[0].startswith('v2_'): # polynomial fit
             p = int(o[0].split(';')[0].split('_')[1])
             n = int(o[0].split(';')[0].split('_')[2])
@@ -814,28 +892,22 @@ def _nSigmas(chi2r_TEST, chi2r_TRUE, NDOF):
     - chi2r_TEST is the hypothesis we test
     - chi2r_TRUE is what we think is what described best the data
     - NDOF: numer of degres of freedom
-
+ 
     chi2r_TRUE <= chi2r_TEST
-
+ 
     returns the nSigma detection
     """
-    p = scipy.stats.chi2.cdf(NDOF, NDOF*chi2r_TEST/chi2r_TRUE)
-    log10p = np.log10(np.maximum(p, 1e-161)) ### Alex: 50 sigmas max
-    #p = np.maximum(p, -100)
-    res = np.sqrt(scipy.stats.chi2.ppf(1-p,1))
-    # x = np.logspace(-15,-12,100)
-    # c = np.polyfit(np.log10(x), np.sqrt(scipy.stats.chi2.ppf(1-x,1)), 1)
-    c = np.array([-0.29842513,  3.55829518])
-    if isinstance(res, np.ndarray):
-        res[log10p<-15] = np.polyval(c, log10p[log10p<-15])
-        res = np.nan_to_num(res)
-        res += 90*(res==0)
-    else:
-        if log10p<-15:
-            res =  np.polyval(c, log10p)
-        if np.isnan(res):
-            res = 90.
-    return res
+    p = scipy.stats.chi2.sf(NDOF*chi2r_TEST/chi2r_TRUE, NDOF)
+    nsigma = np.sqrt(scipy.special.chdtri(1, p))   
+
+    # q = scipy.stats.chi2.cdf(NDOF*chi2r_TEST/chi2r_TRUE, NDOF)
+    # p = 1-q
+    # nsigma = np.sqrt(scipy.stats.chi2.ppf(q, 1))
+    # if isinstance(nsigma, np.ndarray):
+    #     nsigma[p<1e-15] = np.sqrt(scipy.stats.chi2.ppf(1-1e-15, 1))
+    # elif p<1e-15:
+    #     nsigma = np.sqrt(scipy.stats.chi2.ppf(1-1e-15, 1))
+    return nsigma
 
 def _injectCompanionData(data, delta, param):
     """
@@ -877,6 +949,8 @@ def _generateFitData(chi2Data, observables, instruments):
 
             if c[0].split(';')[0] == 'v2':
                 _uv = np.append(_uv, np.sqrt(c[1].flatten()**2+c[2].flatten()**2)/c[3].flatten())
+            elif c[0].split(';')[0] == '|v|':
+                _uv = np.append(_uv, np.sqrt(c[1].flatten()**2+c[2].flatten()**2)/c[3].flatten())
             elif c[0].split(';')[0].startswith('v2_'):
                 _uv = np.append(_uv, np.sqrt(c[1].flatten()**2+c[2].flatten()**2)/c[3][1])
             elif c[0].split(';')[0] == 't3' or c[0].split(';')[0] == 'cp' or\
@@ -886,11 +960,11 @@ def _generateFitData(chi2Data, observables, instruments):
                 tmp = np.maximum(tmp, np.sqrt((c[1]+c[3]).flatten()**2+(c[2]+c[4]).flatten()**2)/c[5].flatten() )
                 _uv = np.append(_uv, tmp)
 
-    _errs += _errs==0. # remove bad point in a dirty way
+    # _errs += _errs==0. # remove bad point in a dirty way
     return _meas, _errs, _uv, np.array(_type), _wl
 
 _N_fitFunc = 0
-def _fitFunc(param, chi2Data, observables, instruments, fitAlso=[], doNotFit=[]):
+def _fitFunc(param, chi2Data, observables, instruments, fitAlso=[], doNotFit=[], corrSpec=0.0):
     """
     fit the data in "chi2data" (only "observables") using starting parameters
 
@@ -906,7 +980,7 @@ def _fitFunc(param, chi2Data, observables, instruments, fitAlso=[], doNotFit=[])
     if param['f']!=0:
         fitOnly.extend(['x', 'y', 'f'])
 
-    if 'v2' in observables or 't3' in observables:
+    if 'v2' in observables or 'v' in observables or 't3' in observables:
        for k in ['diam*', 'diamc', 'fres']:
            if k in param.keys():
                fitOnly.append(k)
@@ -922,9 +996,8 @@ def _fitFunc(param, chi2Data, observables, instruments, fitAlso=[], doNotFit=[])
     # -- does the actual fit
     res = _dpfit_leastsqFit(_modelObservables,
                             list(filter(lambda c: c[0].split(';')[0] in observables and
-                                             c[0].split(';')[1] in instruments,
-                                             chi2Data)),
-                            param, _meas, _errs, fitOnly = fitOnly)
+                            c[0].split(';')[1] in instruments, chi2Data)), param, _meas, _errs,
+                            fitOnly = fitOnly, corrSpec=corrSpec)
 
     # -- _k used in some callbacks
     if '_k' in param.keys():
@@ -937,27 +1010,102 @@ def _fitFunc(param, chi2Data, observables, instruments, fitAlso=[], doNotFit=[])
     _N_fitFunc += 1
     return res
 
-def _chi2Func(param, chi2Data, observables, instruments):
-    """
-    Returns the chi2r comparing model of parameters "param" and data "chi2Data", only
-    considering "observables" (such as v2, cp, t3)
-    """
-    _meas, _errs, _uv, _types, _wl = _generateFitData(chi2Data, observables, instruments)
+# def _chi2Func(param, chi2Data, observables, instruments):
+#     """
+#     Returns the chi2r comparing model of parameters "param" and data "chi2Data", only
+#     considering "observables" (such as v2, cp, t3)
+#     """
+#     _meas, _errs, _uv, _types, _wl = _generateFitData(chi2Data, observables, instruments)
 
-    res = (_meas-_modelObservables(list(filter(lambda c: c[0].split(';')[0] in observables and
-                                                    c[0].split(';')[1] in instruments, chi2Data)), param))
-    res = np.nan_to_num(res) # FLAG == TRUE are nans in the data
-    res[np.iscomplex(res)] = np.abs(res[np.iscomplex(res)])
-    res = np.abs(res)**2/_errs**2
-    res = np.nanmean(res)
+#     res = (_meas-_modelObservables(list(filter(lambda c: c[0].split(';')[0] in observables and
+#                                                     c[0].split(';')[1] in instruments, chi2Data)), param))
+#     res = np.nan_to_num(res) # FLAG == TRUE are nans in the data
+#     res[np.iscomplex(res)] = np.abs(res[np.iscomplex(res)])
+#     res = np.abs(res)**2/_errs**2
+#     res = np.nanmean(res)
 
-    if '_i' in param.keys() and '_j' in param.keys():
-        return param['_i'], param['_j'], res
+#     if '_i' in param.keys() and '_j' in param.keys():
+#         return param['_i'], param['_j'], res
+#     else:
+#         #print('test:', res)
+#         return res
+
+
+def _chi2Func(param, chi2Data, observables, instruments, corrSpec=0.0):
+    """
+    Compute mean chi2 with optional spectral correlations.
+
+    corrSpec = 0: original independent-error calculation
+    corrSpec > 0: first-order autoregressive (AR(1)) correlation between spectral channels
+    """
+
+    data = [c for c in chi2Data
+            if c[0].split(';')[0] in observables
+            and c[0].split(';')[1] in instruments]
+
+    if corrSpec == 0:
+        # Original CANDID behaviour
+        _meas, _errs, _uv, _types, _wl = _generateFitData(chi2Data, observables, instruments)
+        model = _modelObservables(data, param)
+        valid = (np.isfinite(_meas) &np.isfinite(model) &np.isfinite(_errs) &(_errs > 0))
+        if np.any(valid):
+            residuals = (_meas[valid] - model[valid]) / _errs[valid]
+            chi2 = np.mean(np.abs(residuals)**2)
+        else:
+            chi2 = np.nan
+
     else:
-        #print('test:', res)
-        return res
+        if not (0.0 < corrSpec < 1.0):
+            raise ValueError("corrSpec must be in [0,1)")
 
-def _detectLimit(param, chi2Data, observables, instruments, delta=None, method='injection'):
+        models = _modelObservables(data, param, flattened=False)
+
+        chi2sum = 0.0
+        ndata = 0
+
+        for obs, model in zip(data, models):
+            d = np.asarray(obs[-2]) - np.asarray(model)
+            e = np.asarray(obs[-1])
+
+            shape = d.shape
+            d = d.reshape(-1, shape[-1])
+            e = e.reshape(-1, shape[-1])
+
+            for k in range(len(d)):
+                valid = (
+                    np.isfinite(d[k]) &
+                    np.isfinite(e[k]) &
+                    (e[k] > 0)
+                )
+
+                idx = np.flatnonzero(valid)
+                ndata += len(idx)
+
+                if len(idx) == 0:
+                    continue
+
+                z = np.abs(d[k, idx]) / e[k, idx] \
+                    if np.iscomplexobj(d) else \
+                    d[k, idx] / e[k, idx]
+
+                chi2sum += z[0]**2
+
+                if len(idx) > 1:
+                    a = corrSpec ** np.diff(idx)
+                    if np.iscomplexobj(d):
+                        z = d[k, idx] / e[k, idx]
+                    w = (z[1:] - a*z[:-1]) / np.sqrt(1.0 - a**2)
+                    chi2sum += np.sum(np.abs(w)**2)
+
+        chi2 = chi2sum / ndata if ndata > 0 else np.nan
+
+    if '_i' in param and '_j' in param:
+        return param['_i'], param['_j'], chi2
+
+    return chi2
+
+
+def _detectLimit(param, chi2Data, observables, instruments, delta=None, method='Gallenne', n_Sigma=3, corrSpec=0.0):   ### Alex
     """
     Returns the flux ratio (in %) for which the chi2 ratio between binary and UD is 3 sigmas.
 
@@ -973,23 +1121,33 @@ def _detectLimit(param, chi2Data, observables, instruments, delta=None, method='
         tmp = {k:param[k] if k!='f' else 0.0 for k in param.keys()}
         # -- reference chi2 for UD
         if '_i' in param.keys() or '_j' in param.keys():
-            chi2_0 = _chi2Func(tmp, chi2Data, observables, instruments)[-1]
+            chi2_0 = _chi2Func(tmp, chi2Data, observables, instruments, corrSpec=corrSpec)[-1]
         else:
-            chi2_0 = _chi2Func(tmp, chi2Data, observables, instruments)
+            chi2_0 = _chi2Func(tmp, chi2Data, observables, instruments, corrSpec=corrSpec)
 
-    ndata = np.sum([c[-1].size for c in chi2Data if c[0].split(';')[0] in observables and
-                                                    c[0].split(';')[1] in instruments])
+    # ndata = np.sum([c[-1].size for c in chi2Data if c[0].split(';')[0] in observables and
+                                                    # c[0].split(';')[1] in instruments])
+    ### Alex
+    # Count only valid measurements
+    ndata = 0
+    for c in chi2Data:
+        if (c[0].split(';')[0] in observables and c[0].split(';')[1] in instruments):
+            meas = np.asarray(c[-2])
+            errors = np.asarray(c[-1])
+            valid = (np.isfinite(meas) &np.isfinite(errors) &(errors > 0))
+            ndata += np.count_nonzero(valid)
+
     n = 0
     while cond:
         if method=='Absil':
             fr.append(param['f'])
             if '_i' in param.keys() or '_j' in param.keys():
-                chi2.append(_chi2Func(param, chi2Data, observables, instruments)[-1])
+                chi2.append(_chi2Func(param, chi2Data, observables, instruments, corrSpec=corrSpec)[-1])
             else:
-                chi2.append(_chi2Func(param, chi2Data, observables, instruments))
+                chi2.append(_chi2Func(param, chi2Data, observables, instruments, corrSpec=corrSpec))
             nsigma.append(_nSigmas(chi2[-1], chi2_0, ndata))
 
-        elif method=='injection':
+        elif method=='Gallenne':   ### Alex
             fr.append(param['f'])
             # -- copy data
             data = [[x if i==0 else x.copy() for i,x in enumerate(d)]
@@ -1000,19 +1158,26 @@ def _detectLimit(param, chi2Data, observables, instruments, delta=None, method='
             tmp = {k:(param[k] if k!='f' else 0.0) for k in param.keys()} # -- UD
             if 'v2' in observables or 't3' in observables:
                 fit = _fitFunc(tmp, data, observables, instruments,
-                               doNotFit=list(filter(lambda k: k!='diam*', tmp.keys())))
-                a = fit['chi2']
+                               doNotFit=list(filter(lambda k: k!='diam*', tmp.keys())), corrSpec=corrSpec)
+                # a = fit['chi2']
+                ### Alex
+                # Evaluate the fitted UD model using the same
+                # chi2 normalization as the binary model
+                a = _chi2Func(fit['best'],data,observables,instruments, corrSpec=corrSpec)
+                if isinstance(a, tuple):
+                    a = a[-1]
+
             else:
                 a = None
 
             if '_i' in param.keys() or '_j' in param.keys():
                 if a is None:
-                    a = _chi2Func(tmp, data, observables, instruments)[-1] # -- chi2 UD
-                b = _chi2Func(param, data, observables, instruments)[-1] # -- chi2 Binary
+                    a = _chi2Func(tmp, data, observables, instruments, corrSpec=corrSpec)[-1] # -- chi2 UD
+                b = _chi2Func(param, data, observables, instruments, corrSpec=corrSpec)[-1] # -- chi2 Binary
             else:
                 if a is None:
-                    a = _chi2Func(tmp, data, observables, instruments) # -- chi2 UD
-                b = _chi2Func(param, data, observables, instruments) # -- chi2 Binary
+                    a = _chi2Func(tmp, data, observables, instruments, corrSpec=corrSpec) # -- chi2 UD
+                b = _chi2Func(param, data, observables, instruments, corrSpec=corrSpec) # -- chi2 Binary
             chi2.append((a,b))
             nsigma.append(_nSigmas(a, b, ndata))
 
@@ -1044,9 +1209,9 @@ def _detectLimit(param, chi2Data, observables, instruments, delta=None, method='
     fr = fr[np.argsort(nsigma)]
     nsigma = nsigma[np.argsort(nsigma)]
     if '_i' in param.keys() and '_j' in param.keys():
-        return param['_i'], param['_j'], np.interp(3, nsigma, fr)
+        return param['_i'], param['_j'], np.interp(n_Sigma, nsigma, fr)   ### Alex
     else:
-        return np.interp(3, nsigma, fr)
+        return np.interp(n_Sigma, nsigma, fr)   ### Alex
 
 # == The main class
 class Open:
@@ -1063,6 +1228,18 @@ class Open:
           used (cos and sin of phase closure). Results are not strictly equivalent
         load OIFITS file assuming one target, one OI_VIS2, one OI_T3 and one WAVE table
         """
+        
+        ### Alex
+        print("""
+        ========================== This is CANDID ==============================
+        [C]ompanion [A]nalysis and [N]on-[D]etection in [I]nterferometric [D]ata
+                          https://github.com/amerand/CANDID
+        ========================================================================
+        """)
+        print(' version:', __version__)
+        variables()
+        print()
+
         self.wlOffset = wlOffset # mainly to correct AMBER poor wavelength calibration...
         self.v2bias = v2bias
         self.loadOnlyInstruments = instruments
@@ -1139,6 +1316,10 @@ class Open:
 
         # -- keep track of what is done
         self.history = []
+        
+        # ### Alex
+        # self.orbel = {}
+        # self.wlRange = []
 
     def setLDcoefAlpha(self, alpha):
         """
@@ -1146,14 +1327,13 @@ class Open:
         """
         self.alpha=alpha
         return
-    def fitUD(self, forcedDiam=None, fitAlso=None, guess=1.0):
+    def fitUD(self, forcedDiam=None, fitAlso=None, guess=1.0, corrSpec=0.0):
         """
         FIT UD diameter model to the data (if )
         """
         # -- fit diameter if possible
         if not forcedDiam is None:
-            if isinstance(forcedDiam, float) or \
-                isinstance(forcedDiam, int):
+            if isinstance(forcedDiam, float) or isinstance(forcedDiam, int):
                 self.diam = forcedDiam
             else:
                 print(' > WARNING: assume unresolved diam=0.0mas')
@@ -1161,7 +1341,7 @@ class Open:
                 self.diam = 0.0
 
         if forcedDiam is None and \
-            ('v2' in self.observables or 't3' in self.observables) and\
+            ('v2' in self.observables or '|v|' in self.observables or 't3' in self.observables) and\
             ('v2' in [c[0].split(';')[0] for c in self._chi2Data] or
              't3' in [c[0].split(';')[0] for c in self._chi2Data]):
             tmp = {'x':0.0, 'y':0.0, 'f':0.0, 'diam*':guess, 'alpha*':self.alpha}
@@ -1172,8 +1352,9 @@ class Open:
 
             for _k in self.dwavel.keys():
                 tmp['dwavel;'+_k] = self.dwavel[_k]
-            fit_0 = _fitFunc(tmp, self._chi2Data, self.observables,
-                                self.instruments, fitAlso=fitAlso)
+            fit_0 = _fitFunc(tmp, self._chi2Data, self.observables, self.instruments, fitAlso=fitAlso,
+                            corrSpec=corrSpec)
+            
             self.chi2_UD = fit_0['chi2']
             print(' | best fit diameter: %5.3f +- %5.3f mas'%(fit_0['best']['diam*'],
                                                            fit_0['uncer']['diam*']))
@@ -1189,14 +1370,14 @@ class Open:
             if self.alpha == 0:
                 print(' | Chi2 UD for diam=%4.3fmas'%self.diam)
             else:
-                print(' | Chi2 LD for diam=%4.3fmas, alpha=%4.3f'%self.diam)
+                print(' | Chi2 LD for diam=%4.3fmas, alpha=%4.3f'%(self.diam,self.alpha))
 
             tmp = {'x':0.0, 'y':0.0, 'f':0.0, 'diam*':self.diam, 'alpha*':self.alpha}
             for _k in self.dwavel.keys():
                 tmp['dwavel;'+_k] = self.dwavel[_k]
             #fit_0 = _fitFunc(tmp, self._chi2Data, self.observables)
             self.chi2_UD = _chi2Func(tmp, self._chi2Data, self.observables,
-                                        self.instruments)
+                                        self.instruments, corrSpec=corrSpec)
             self.ediam = np.nan
             print(' |  chi2 = %4.3f'%self.chi2_UD)
         else:
@@ -1204,6 +1385,7 @@ class Open:
             self.diam = None
             self.ediam = np.nan
             self.chi2_UD = 1.0
+            
         return
 
     def _initOiData(self):
@@ -1213,11 +1395,17 @@ class Open:
         self.wavel_3m = {} # -- min, mean, max
         self.telArray = {}
         self._rawData, self._delta = [], []
-        self.smearFov = 5e3 # bandwidth smearing FoV, in mas
+        self.smearFov = 100e5 # bandwidth smearing FoV, in mas ###Alex
         self.diffFov = 5e3 # diffraction FoV, in mas
+        self.smearFovFT, self.smearFovSC = 0,0
         self.minSpatialScale = 5e3
         self._delta = []
+        ### Alex
+        self.baselines = {}
+        self.orbel = {}
+        self.wlRange = []
         return
+    
     def _copyRawData(self):
         """
         create a copy of the raw data
@@ -1245,8 +1433,10 @@ class Open:
         else:
             testInst = lambda h: h.header['INSNAME'] in self.loadOnlyInstruments
 
+        spChan = {} ### Alex
         # -- load Wavelength and Array: ----------------------------------------------
         for hdu in self._fitsHandler[1:]:
+            # print(testInst(hdu))
             if hdu.header['EXTNAME']=='OI_WAVELENGTH' and testInst(hdu):
                 self.wavel[hdu.header['INSNAME']] = self.wlOffset + hdu.data['EFF_WAVE']*1e6 # in um
                 self.wavel_3m[hdu.header['INSNAME']] = (self.wlOffset + self.wavel[hdu.header['INSNAME']].min(),
@@ -1254,9 +1444,27 @@ class Open:
                                                         self.wlOffset + self.wavel[hdu.header['INSNAME']].max())
                 self.all_dwavel[hdu.header['INSNAME']] = hdu.data['EFF_BAND']*1e6
 
-                self.all_dwavel[hdu.header['INSNAME']] *= 2. # assume the limit is not the pixel
                 self.dwavel[hdu.header['INSNAME']] = \
                         np.mean(self.all_dwavel[hdu.header['INSNAME']])
+                if type(hdu.data['EFF_WAVE'])==np.ndarray:
+                    try:
+                        print(' | EFF_BAND/gradient(EFF_WAVE)', hdu.header['INSNAME'], '~',
+                            '%.3f'%np.mean(hdu.data['EFF_BAND']/np.gradient(hdu.data['EFF_WAVE'])))
+                    except:
+                        pass
+                else:
+                    # -- nothing to do
+                    pass
+
+                spChan[hdu.header['INSNAME']] = len(hdu.data['EFF_WAVE'].flatten()) ### Alex
+
+                # if type(hdu.data['EFF_WAVE'])==np.ndarray:
+                #     print(' | EFF_BAND/gradient(EFF_WAVE)', hdu.header['INSNAME'], '~',
+                #         '%.3f'%np.mean(hdu.data['EFF_BAND']/np.gradient(hdu.data['EFF_WAVE'])))
+                # else:
+                #     # -- nothing to do
+                #     pass
+
             if hdu.header['EXTNAME']=='OI_ARRAY':
                 name = hdu.header['ARRNAME']
                 diam = hdu.data['DIAMETER'].mean()
@@ -1266,7 +1474,18 @@ class Open:
                             diam = 1.8
                         if 'UT' in hdu.data['TEL_NAME'][0]:
                             diam = 8.2
+                    if 'NACO' in  name:                                         ### Alex
+                        diam = 8.2                                              ### Alex
+                    if 'SAM' in  name:                                         ### Alex
+                        diam = 8.2                                              ### Alex
+                    if 'SPHERE_DATA' in  name:                                         ### Alex
+                        diam = 8.2                                              ### Alex
                 self.telArray[name] = diam
+                self.baselines[filename.split('/')[-1]] = hdu.data['STA_NAME'][0]   ### Alex
+                baseline = hdu.data['STA_NAME'][0]                                  ### Alex
+                for t in hdu.data['STA_NAME'][1:]:                                  ### Alex
+                    self.baselines[filename.split('/')[-1]] += '-'+t                ### Alex
+                    baseline += '-'+t
 
         # -- load all data:
         maxRes = 0.0 # -- in Mlambda
@@ -1277,17 +1496,31 @@ class Open:
         amberWLmin, amberWLmax = 1.4, 2.5 # -- H+K
         #amberWLmin, amberWLmax = 1.0, 2.5 # -- J+H+K
 
+        lenCP, lenV2, lenV = {}, {}, {} ### Alex
         amberAtmBand = [1.0, 1.35, 1.9]
         for hdu in self._fitsHandler[1:]:
-            if hdu.header['EXTNAME'] in ['OI_T3', 'OI_VIS2'] and testInst(hdu):
+            if hdu.header['EXTNAME'] in ['OI_T3', 'OI_VIS2', 'OI_VIS'] and testInst(hdu):
                 ins = hdu.header['INSNAME']
+                # if type(ins) is not str:        ### Alex
+                #     ins = 'SAM'              ### Alex
+                    
                 arr = hdu.header['ARRNAME']
-
+                if arr=='NACO':                 ### Alex
+                    self.telArray[arr] = 8.2    ### Alex
+                if arr=='SAM':                 ### Alex
+                    self.telArray[arr] = 8.2    ### Alex
+                if arr=='SPHERE_DATA':                 ### Alex
+                    self.telArray[arr] = 8.2    ### Alex
+                    
             if hdu.header['EXTNAME']=='OI_T3' and testInst(hdu):
                 # -- CP
                 data = hdu.data['T3PHI']*np.pi/180
                 data[hdu.data['FLAG']] = np.nan # we'll deal with that later...
                 data[hdu.data['T3PHIERR']>1e8] = np.nan # we'll deal with that later...
+                data[hdu.data['T3PHIERR']==0] = np.nan # we'll deal with that later...  ### Alex
+                data[hdu.data['T3PHI']>200] = np.nan # we'll deal with that later... ### Alex
+                self.sta_index_T3 = hdu.data['STA_INDEX']   ### Alex
+
                 if len(data.shape)==1:
                     data = np.array([np.array([d]) for d in data])
                 err = hdu.data['T3PHIERR']*np.pi/180
@@ -1302,6 +1535,10 @@ class Open:
                     for b in amberAtmBand:
                         data[np.abs(wl-b)<0.05] = np.nan
 
+                flags = np.invert(hdu.data['FLAG'].flatten())           ### Alex
+                lenCP[ins] = len(hdu.data['T3PHI'].flatten()[flags])    ### Alex
+                self.NDataT3 = len(hdu.data['T3PHI'])
+                
                 if not reducePoly is None:
                     p = []
                     ep = []
@@ -1335,16 +1572,17 @@ class Open:
                               self.wavel[ins][None,:]+0*hdu.data['V1COORD'][:,None],
                               hdu.data['MJD'][:,None]+0*self.wavel[ins][None,:],
                               data, err])
-                    else:
+                    elif largeCP=='iCP': ###ALEX
                         # -- complex closure phase: t3 normalized, i.e exp(i*CP)
-                        # self._rawData.append(['icp;'+ins,
-                        #     hdu.data['U1COORD'][:,None]+0*self.wavel[ins][None,:],
-                        #     hdu.data['V1COORD'][:,None]+0*self.wavel[ins][None,:],
-                        #     hdu.data['U2COORD'][:,None]+0*self.wavel[ins][None,:],
-                        #     hdu.data['V2COORD'][:,None]+0*self.wavel[ins][None,:],
-                        #     self.wavel[ins][None,:]+0*hdu.data['V1COORD'][:,None],
-                        #     hdu.data['MJD'][:,None]+0*self.wavel[ins][None,:],
-                        #     np.exp(1j*data), err])
+                        self._rawData.append(['icp;'+ins,
+                            hdu.data['U1COORD'][:,None]+0*self.wavel[ins][None,:],
+                            hdu.data['V1COORD'][:,None]+0*self.wavel[ins][None,:],
+                            hdu.data['U2COORD'][:,None]+0*self.wavel[ins][None,:],
+                            hdu.data['V2COORD'][:,None]+0*self.wavel[ins][None,:],
+                            self.wavel[ins][None,:]+0*hdu.data['V1COORD'][:,None],
+                            hdu.data['MJD'][:,None]+0*self.wavel[ins][None,:],
+                            np.exp(1j*data), err])
+                    else:
                         # -- cos(CP) and sin(CP)
                         self._rawData.append(['ccp;'+ins,
                             hdu.data['U1COORD'][:,None]+0*self.wavel[ins][None,:],
@@ -1373,6 +1611,10 @@ class Open:
                 data /= np.sqrt(self.v2bias)**3
                 data[hdu.data['FLAG']] = np.nan # we'll deal with that later...
                 data[hdu.data['T3AMPERR']>1e8] = np.nan # we'll deal with that later...
+                # data[hdu.data['T3AMP']>1.1] = np.nan # we'll deal with that later...### Alex
+                # data[hdu.data['T3AMPERR']>1] = np.nan # we'll deal with that later...### Alex
+                # data[hdu.data['T3AMPERR']<0.] = np.nan # we'll deal with that later...  ### Alex
+                
                 if len(data.shape)==1:
                     data = np.array([np.array([d]) for d in data])
                 err = hdu.data['T3AMPERR']
@@ -1402,11 +1644,18 @@ class Open:
                 Bmax = (hdu.data['U1COORD']**2+hdu.data['V1COORD']**2).max()
                 Bmax = max(Bmax, (hdu.data['U2COORD']**2+hdu.data['V2COORD']**2).max())
                 Bmax = max(Bmax, ((hdu.data['U1COORD']+hdu.data['U2COORD'])**2
-                                   +(hdu.data['U1COORD']+hdu.data['V2COORD'])**2).max())
+                                   +(hdu.data['V1COORD']+hdu.data['V2COORD'])**2).max())
                 Bmax = np.sqrt(Bmax)
                 maxRes = max(maxRes, Bmax/self.wavel[ins].min())
-                self.smearFov = min(self.smearFov, 2*self.wavel[ins].min()**2/self.dwavel[ins]/Bmax*180*3.6/np.pi)
-                self.diffFov = min(self.diffFov, 1.2*self.wavel[ins].min()/self.telArray[arr]*180*3.6/np.pi)
+                # print('CP',Bmax, self.wavel[ins].min(), self.dwavel[ins])
+                # if 'GRAVITY' in ins: ###Alex
+                #     if 'GRAVITY_FT' in ins:
+                #         self.smearFovFT = min(self.smearFov, self.wavel[ins].min()**2/self.dwavel[ins]/Bmax*180*3.6/np.pi)
+                #     else:
+                #         self.smearFovSC = min(self.smearFov, self.wavel[ins].min()**2/self.dwavel[ins]/Bmax*180*3.6/np.pi)
+                # else:
+                #     self.smearFov = min(self.smearFov, self.wavel[ins].min()**2/self.dwavel[ins]/Bmax*180*3.6/np.pi)
+                self.diffFov = min(self.diffFov, self.wavel[ins].min()/self.telArray[arr]*180*3.6/np.pi)
 
             if hdu.header['EXTNAME']=='OI_VIS2' and testInst(hdu):
                 data = hdu.data['VIS2DATA']
@@ -1416,7 +1665,14 @@ class Open:
                 if len(err.shape)==1:
                     err = np.array([np.array([e]) for e in err])
                 data[hdu.data['FLAG']] = np.nan # we'll deal with that later...
+                # data[hdu.data['VIS2DATA']<0.] = np.nan # we'll deal with that later...  ### Alex
+                # data[hdu.data['VIS2DATA']>1.1] = np.nan # we'll deal with that later...  ### Alex
+                self.sta_index_VIS = hdu.data['STA_INDEX']   ### Alex
 
+                flags = np.invert(hdu.data['FLAG'].flatten())                           ### Alex
+                lenV2[ins] = len(hdu.data['VIS2DATA'].flatten()[flags])                 ### Alex
+                self.NDataVIS = len(hdu.data['VIS2DATA'])
+                
                 data /= self.v2bias
 
                 if 'AMBER' in ins:
@@ -1451,7 +1707,7 @@ class Open:
                           hdu.data['MJD'],
                           np.array([x['A'+str(j)] for x in p]),
                           np.array([x['A'+str(j)] for x in ep])])
-                print('KLUDGE on V2 err')
+                # print('KLUDGE on V2 err')
                 self._rawData.append(['v2;'+ins,
                       hdu.data['UCOORD'][:,None]+0*self.wavel[ins][None,:],
                       hdu.data['VCOORD'][:,None]+0*self.wavel[ins][None,:],
@@ -1459,16 +1715,60 @@ class Open:
                       hdu.data['MJD'][:,None]+0*self.wavel[ins][None,:],
                       data, err])
 
+                mjd = np.mean(hdu.data['MJD'].flatten())   ### Alex
                 Bmax = (hdu.data['UCOORD']**2+hdu.data['VCOORD']**2).max()
                 Bmax = np.sqrt(Bmax)
+                self.Bmax = Bmax*1
+                self.Bmin = np.sqrt(hdu.data['UCOORD']**2+hdu.data['VCOORD']**2).min()
                 maxRes = max(maxRes, Bmax/self.wavel[ins].min())
-                self.smearFov = min(self.smearFov, self.wavel[ins].min()**2/self.dwavel[ins]/Bmax*180*3.6/np.pi)
-                self.diffFov = min(self.diffFov, 1.2*self.wavel[ins].min()/self.telArray[arr]*180*3.6/np.pi)
+                # print('V2',Bmax, self.wavel[ins].min(), self.dwavel[ins])
+                if 'GRAVITY' in ins: ###Alex
+                    if 'GRAVITY_FT' in ins:
+                        self.smearFovFT = np.min([self.smearFov, self.wavel[ins].min()**2/self.dwavel[ins]/Bmax*180*3.6/np.pi])
+                    else:
+                        self.smearFovSC = np.min([self.smearFov, self.wavel[ins].min()**2/self.dwavel[ins]/Bmax*180*3.6/np.pi])
+                else:
+                    self.smearFov = np.min([self.smearFov, self.wavel[ins].min()**2/self.dwavel[ins]/Bmax*180*3.6/np.pi])
+                self.diffFov = np.min([self.diffFov, self.wavel[ins].min()/self.telArray[arr]*180*3.6/np.pi])
+
+            ### Alex
+            if hdu.header['EXTNAME']=='OI_VIS':
+                data = hdu.data['VISAMP']
+                if len(data.shape)==1:
+                    data = np.array([np.array([d]) for d in data])
+                err = hdu.data['VISAMPERR']
+                if len(err.shape)==1:
+                    err = np.array([np.array([e]) for e in err])
+                data[hdu.data['FLAG']] = np.nan # we'll deal with that later...
+
+                flags = np.invert(hdu.data['FLAG'].flatten())                           
+                lenV[ins] = len(hdu.data['VISAMP'].flatten()[flags])    
+
+                self._rawData.append(['|v|;'+ins,
+                      hdu.data['UCOORD'][:,None]+0*self.wavel[ins][None,:],
+                      hdu.data['VCOORD'][:,None]+0*self.wavel[ins][None,:],
+                      self.wavel[ins][None,:]+0*hdu.data['VCOORD'][:,None],
+                      hdu.data['MJD'][:,None]+0*self.wavel[ins][None,:],
+                      data, err])             
 
         self.minSpatialScale = min(1e-6/maxRes*180*3600*1000/np.pi, self.minSpatialScale)
+        # print(' | Smallest spatial scale:    %7.2f mas'%(1e-6/maxRes*180*3600*1000/np.pi)) ### Alex
         print(' | Smallest spatial scale:    %7.2f mas'%(self.minSpatialScale))
         print(' | Diffraction Field of view: %7.2f mas'%(self.diffFov))
-        print(' | WL Smearing Field of view: %7.2f mas'%(self.smearFov))
+        if 'GRAVITY' in ins:
+            print(' | WL Smearing Field of view: FT: %7.0f mas, SC: %7.0f mas'%(self.smearFovFT, self.smearFovSC))
+            self.smearFov = np.min([self.smearFovFT, self.smearFovSC])
+        else:
+            print(' | WL Smearing Field of view: %7.2f mas'%(self.smearFov))            
+        if 'SAM' not in ins:
+            print(' | baselines: %s  (min/max = %.1f/%.1f m)' %(baseline,self.Bmin,self.Bmax))     ### Alex
+        for instr in lenCP.keys():          ### Alex
+            print(' | %s: %i V2 and %i CP measurements / %i spectral channels (%.2f-%.2fum)' %(instr, lenV2[instr], lenCP[instr], spChan[instr], np.min(self.wavel[instr]),np.max(self.wavel[instr])))  ### Alex
+        # for instr in lenCP.keys():          ### Alex
+        #     print(' | Wavelength min/max for %s: %.2f/%.2fum'%(instr, np.min(self.wavel[instr]),np.max(self.wavel[instr])))
+        
+        print(' | MJD: %.3f' %mjd)           ### Alex
+        
         self._fitsHandler.close()
         return
     def _compute_delta(self):
@@ -1531,8 +1831,9 @@ class Open:
                 tmp.append( _estimateCorrelation(d[-2][k], d[-1][k], model))
             self.corrSC.append(tmp)
             if verbose:
-                print('   ', d[0], '<E_syst / E_stat> = %4.2f'%(np.mean(tmp)))
+                print('   ', d[0], '<E_syst / E_stat> = %4.3f'%(np.mean(tmp)))
         return
+    
     def _estimateNsmear(self):
         _meas, _errs, _uv, _types, _wl = _generateFitData(self._rawData,
                                                           self.observables,
@@ -1545,8 +1846,8 @@ class Open:
                 _dwavel = np.append(_dwavel, np.ones(c[-2].shape).flatten()*
                                         self.dwavel[c[0].split(';')[1]])
         res = (_uv*self.rmax/(_wl-0.5*_dwavel)-_uv*self.rmax/(_wl+0.5*_dwavel))*0.004848136
-        #print('DEBUG:', res)
-        CONFIG['Nsmear'] = max(int(np.ceil(4*res.max())), 3)
+        # print('DEBUG:', res)
+        CONFIG['Nsmear'] = np.max([int(np.ceil(4*res.max())), 3])
         print(' | setting up Nsmear = %d'%CONFIG['Nsmear'])
         return
 
@@ -1591,6 +1892,7 @@ class Open:
             p.close()
             p.join()
         return (time.time()-t)/len(params)
+            
     def _cb_chi2Map(self, r):
         """
         callback function for chi2Map()
@@ -1612,7 +1914,7 @@ class Open:
         return
 
     def chi2Map(self, step=None, fratio=None, addCompanion=None, removeCompanion=None,
-                fig=0, diam=None, rmin=None, rmax=None):
+                fig=0, diam=None, rmin=None, rmax=None, corrSpec=0.):
         """
         Performs a chi2 map between rmin and rmax (should be defined) with step
         "step". The diameter is taken as the best fit UD diameter (biased if
@@ -1623,8 +1925,8 @@ class Open:
         as {'x':mas, 'y':mas, 'f':fratio in %}. 'f' will be forced to be positive.
         """
         if step is None:
-            step = 1/5. * self.minSpatialScale
-            print(' | step= not given, using 1/5 X smallest spatial scale = %4.2f mas'%step)
+            step = self.minSpatialScale
+            print(' | step= not given, using smallest spatial scale = %4.2f mas'%step)
 
         #--
         if rmin is None:
@@ -1634,8 +1936,11 @@ class Open:
             self.rmin = rmin
 
         if rmax is None:
-            self.rmax = 1.2*self.smearFov
-            print(" | rmax= not given, set to 1.2*Field of View: rmax=%5.2f mas"%(self.rmax))
+            if any('GRAVITY' in ins for ins in self.instruments): ### Alex
+                self.rmax = 1.2*self.smearFovFT
+            else:
+                self.rmax = 1.2*self.smearFov
+            print(" | rmax= not given, set to 1.2*Field of View (smallest if several instruments): rmax=%5.2f mas"%(self.rmax))
         else:
             self.rmax = rmax
         self._estimateNsmear()
@@ -1665,7 +1970,12 @@ class Open:
 
         # -- NO! the fitUD should not fix the diameter, the binary fit should:
         #self.fitUD(forcedDiam=diam)
-        self.fitUD()
+        self.fitUD(corrSpec=corrSpec)
+        ### Alex
+        paramUD = {'x': 0.0, 'y': 0.0, 'f': 0.0,'diam*': self.diam, 'alpha*': self.alpha}
+        for k in self.dwavel:
+            paramUD['dwavel;' + k] = self.dwavel[k]
+        self.chi2_UD = _chi2Func(paramUD, self._chi2Data,self.observables, self.instruments, corrSpec=corrSpec)
 
         # -- prepare the grid
         allX = np.linspace(-self.rmax, self.rmax, N)
@@ -1688,7 +1998,7 @@ class Open:
                           'f':1.0, 'diam*':self.diam, 'alpha*':self.alpha}
                 for _k in self.dwavel.keys():
                     tmp['dwavel;'+_k] = self.dwavel[_k]
-                params.append((tmp,self._chi2Data, self.observables, self.instruments))
+                params.append((tmp,self._chi2Data, self.observables, self.instruments, corrSpec))
             est = self._estimateRunTime(_chi2Func, params)
             est *= np.sum(self.mapChi2>=0)
             print('... it should take about %d seconds'%(int(est)))
@@ -1716,11 +2026,11 @@ class Open:
                     if p is None:
                         # -- single thread:
                         self._cb_chi2Map(_chi2Func(params, self._chi2Data,
-                                                    self.observables, self.instruments))
+                                        self.observables, self.instruments, corrSpec=corrSpec))
                     else:
                         # -- multi-thread:
                         p.apply_async(_chi2Func, (params, self._chi2Data,
-                                    self.observables, self.instruments),
+                                    self.observables, self.instruments, corrSpec),
                                     callback=self._cb_chi2Map)
         if not p is None:
             p.close()
@@ -1738,7 +2048,10 @@ class Open:
         print(' | at X,Y  : %6.2f, %6.2f mas'%(x0, y0))
         #print(' | Nsigma  : %5.2f'%s0)
         print(' | NDOF=%d'%( self.ndata()-1),end=' ')
-        print(' | n sigma detection: %5.2f (fully uncorrelated errors)'%s0)
+        if s0>8.:
+            print(' | n sigma detection: >%5.0f (fully uncorrelated errors)'%s0)
+        else:
+            print(' | n sigma detection: %5.2f (fully uncorrelated errors)'%s0)
 
         plt.close(fig)
         if CONFIG['suptitle']:
@@ -1763,11 +2076,11 @@ class Open:
         ax1.set_aspect('equal')
 
         if CONFIG['chi2 scale']=='log':
-            tit = 'log10[$\chi^2_\mathrm{BIN}/\chi^2_\mathrm{UD}$] with $\chi^2_\mathrm{UD}$='
-            plt.pcolormesh(X, Y, np.log10(self.mapChi2/self.chi2_UD), cmap=CONFIG['color map'])
+            tit = r'log10[$\chi^2_\mathrm{BIN}/\chi^2_\mathrm{UD}$] with $\chi^2_\mathrm{UD}$='
+            plt.pcolormesh(X, Y, np.log10(self.mapChi2/self.chi2_UD), cmap=CONFIG['color map'], shading='auto')
         else:
-            tit = '$\chi^2_\mathrm{BIN}/\chi^2_\mathrm{UD}$ with $\chi^2_\mathrm{UD}$='
-            plt.pcolormesh(X, Y, self.mapChi2/self.chi2_UD, cmap=CONFIG['color map'])
+            tit = r'$\chi^2_\mathrm{BIN}/\chi^2_\mathrm{UD}$ with $\chi^2_\mathrm{UD}$='
+            plt.pcolormesh(X, Y, self.mapChi2/self.chi2_UD, cmap=CONFIG['color map'], shading='auto')
         if self.chi2_UD>0.05:
             tit += '%4.2f'%(self.chi2_UD)
         else:
@@ -1776,8 +2089,10 @@ class Open:
         plt.title(tit)
 
         plt.colorbar(format='%0.2f')
-        plt.xlabel(r'E $\leftarrow\, \Delta \alpha$ (mas)')
-        plt.ylabel(r'$\Delta \delta\, \rightarrow$ N (mas)')
+        # plt.xlabel(r'E $\leftarrow\, \Delta \alpha$ (mas)')
+        # plt.ylabel(r'$\Delta \delta\, \rightarrow$ N (mas)')
+        plt.xlabel(r'$\Delta \alpha$ (mas)')                ### Alex
+        plt.ylabel(r'$\Delta \delta$ (mas)')                ### Alex
         plt.xlim(self.rmax, -self.rmax)
         plt.ylim(-self.rmax, self.rmax)
 
@@ -1788,10 +2103,10 @@ class Open:
         plt.pcolormesh(X, Y,
                        _nSigmas(self.chi2_UD,
                                 np.minimum(self.mapChi2, self.chi2_UD),
-                                self.ndata()),
-                       cmap=CONFIG['color map'])
+                                self.ndata()), cmap=CONFIG['color map'], shading='auto')
         plt.colorbar(format='%0.2f')
-        plt.xlabel(r'E $\leftarrow\, \Delta \alpha$ (mas)')
+        # plt.xlabel(r'E $\leftarrow\, \Delta \alpha$ (mas)')
+        plt.xlabel(r'$\Delta \alpha$ (mas)')                ### Alex
 
         plt.xlim(self.rmax, -self.rmax)
         plt.ylim(-self.rmax, self.rmax)
@@ -1801,7 +2116,10 @@ class Open:
         plt.plot([x0, x0], [y0+0.05*self.rmax, y0+0.1*self.rmax], '-r', alpha=0.5, linewidth=2)
         plt.plot([x0-0.05*self.rmax, x0-0.1*self.rmax], [y0, y0], '-r', alpha=0.5, linewidth=2)
         plt.plot([x0+0.05*self.rmax, x0+0.1*self.rmax], [y0, y0], '-r', alpha=0.5, linewidth=2)
-        plt.text(0.9*x0, 0.9*y0, r'n$\sigma$=%3.1f'%s0, color='r')
+        # if s0>8.:
+        #     plt.text(0.9*x0, 0.9*y0, r'n$\sigma$>%3.1f'%s0, color='r')
+        # else:
+        plt.text(0.9*x0, 0.9*y0, r'n$\sigma$=%3.1f'%s0, color='r')            
         return
 
     def _cb_fitFunc(self, r):
@@ -1828,7 +2146,9 @@ class Open:
 
     def fitMap(self, step=None,  fig=1, addCompanion=None,
                removeCompanion=None, rmin=None, rmax=None, fratio=2.0,
-               doNotFit=[], addParam={}, beta=1.0, showNmin=1):
+               doNotFit={}, addParam={}, beta=1.0, showNmin=1, diam=None, nbDetect=1, saveFig=0,
+               region=0, plotNSigmaOnly=1, corrSpec=0.0):   ### Alex
+        
         """
         - filename: a standard OIFITS data file
         - N: starts fits on a NxN grid
@@ -1836,30 +2156,63 @@ class Open:
         - rmin: do not look into the inner radius, in mas
         - fig=0: the figure number (default 0)
         - fratio: initial flux ratio for each fit (default=2 for 2%)
+        - addfits: add the fit and fimap in the FITS file, as a binary table    ### Alex
+        - nbDetect: Choose the number of detected features to plot on the map:  ### Alex
+                    - nbDetect = 3: will plot the third best minimum            ### Alex
+                    - nbDetect = [3]: will plot all the minimum til the third   ### Alex
+        - For known spectroscopic binaries, some orbital parameters (Porb, ecc, MT and distance) can be given
+            before to set the maximum search radius. It is recommended to set the total mass with +1.0Msun and
+            the distance with -50pc to insure:
+                    - c.orbel = {'Porb': 1000, # Orbital period in days
+                                 'ecc': 0.5,   # Eccentricity
+                                  'MT': 10.,   # Total mass of the system, i.e. MT = M1 + M2 in Msun
+                                  'dist': 500  # Distance to the system in pc
+                                 }
+            The maximum allowed separation is then given by:
+                    - rmax = amax*(1 + ecc)
+                    - amax = (MT*(Porb/365.25)**2)**(1./3)/dist  # in arcsec
+
+        - if region=[xc,yc,winSize], the searchgrid will be centred on (xc,yc), and with the grid as
+                    (x,y) = (xc-winSize:xc+winSize, xc-winSize:xc+winSize)
+        
         """
         result = {'call':{'method':'fitMap'},
                   'internal':{},
                   'result':{}}
 
         if step is None:
-            step = np.sqrt(2)*self.minSpatialScale
-            print(' | step= not given, using sqrt(2) x smallest spatial scale = %4.2f mas'%step)
+            step = self.minSpatialScale
+            print(' | step= not given, using smallest spatial scale = %4.2f mas'%step)
         result['call']['step']=step
         if rmin is None:
             self.rmin = self.minSpatialScale
-            print(" | rmin= not given, set to smallest spatial scale: rmin=%5.2f mas"%(self.rmin))
+            print(" | rmin= not given, set to smallest spatial scale: rmin=%4.2f mas"%(self.rmin))
         else:
             self.rmin = rmin
         result['call']['rmin']=self.rmin
 
         if rmax is None:
-            self.rmax = 1.2*self.smearFov
-            print(" | rmax= not given, set to 1.2*Field of View (bandwidth smearing): rmax=%5.2f mas"%(self.rmax))
+            if 'GRAVITY' in self.instruments: ### Alex
+                self.rmax = 1.2*self.smearFovFT
+            else:
+                self.rmax = 1.2*self.smearFov
+            if not self.orbel.keys(): ### Alex
+                print(" | rmax= not given, set to Field of View (bandwidth smearing): rmax=%5.2f mas"%(self.rmax))
         else:
             self.rmax = rmax
+        
+        ###ALEX
+        if self.orbel.keys():
+            amax = (self.orbel['MT']*(self.orbel['Porb']/365.25)**2)**(1./3)/self.orbel['dist']*1000. 
+            rmax = amax*(1 + self.orbel['ecc'])
+            self.rmax = rmax
+            print(' | \033[92mrmax set to %5.2f mas according the given orbital parameters: \033[0m'%(self.rmax))
+            print(' | \033[92m ',self.orbel,'\033[0m')
+        
+        
         result['call']['rmax']=self.rmax
 
-        result['call']['fratio']=fratio
+        result['call']['fratio']=fratio if 'f' not in doNotFit.keys() else doNotFit['f']   ### Alex
         result['call']['addParam']=addParam
         result['call']['doNotFit']=doNotFit
 
@@ -1874,11 +2227,75 @@ class Open:
         #self.rmin = max(step, self.rmin)
         print(' | observables:', self.observables, 'from', self.ALLobservables)
         print(' | instruments:', self.instruments, 'from', self.ALLinstruments)
+        print(' | baselines: ',[self.baselines[o] for o in self.baselines])   ### Alex
+        print(' | mean JD: %.6f' %np.mean(self.allMJD+2400000.5))     ### Alex
         result['internal']['observables']=self.observables
         result['internal']['instruments']=self.instruments
 
         # -- start with all data
-        self._chi2Data = self._copyRawData()
+        # self._chi2Data = self._copyRawData()
+        
+        ### Selecting wavelength range ### Alex
+        np.seterr(invalid='ignore')
+        if self.wlRange:
+            # print(self._rawData[0][3])
+            self._chi2Data = []
+            for k, data_1 in enumerate(self._rawData): 
+                for kk, data_2 in enumerate(self._rawData[k]): 
+                    if self._rawData[k][0][:2] in ['v2', '|v']: 
+                        if kk==0: 
+                            self._chi2Data.append([self._rawData[k][0]]) 
+                        else: 
+                            tmp_ = pd.DataFrame(self._rawData[k][kk]).fillna(np.inf).to_numpy()
+                            tmp = np.where((self._rawData[k][3]<self.wlRange[1])*(self._rawData[k][3]>self.wlRange[0]), tmp_, np.nan)
+                            tmp = pd.DataFrame(tmp)
+                            tmp = tmp.dropna(axis=1)
+                            tmp = tmp.replace([np.inf,-np.inf], np.nan)
+                            self._chi2Data[k].append(tmp.to_numpy())
+                    if self._rawData[k][0][:2] in ['t3','cp','ic']: 
+                        if kk==0: 
+                            self._chi2Data.append([self._rawData[k][0]])  
+                        else: 
+                            tmp_ = pd.DataFrame(self._rawData[k][kk]).fillna(np.inf).to_numpy()
+                            tmp = np.where((self._rawData[k][5]<self.wlRange[1])*(self._rawData[k][5]>self.wlRange[0]), tmp_, np.nan)
+                            tmp = pd.DataFrame(tmp)
+                            tmp = tmp.dropna(axis=1)
+                            tmp = tmp.replace([np.inf,-np.inf], np.nan)
+                            self._chi2Data[k].append(tmp.to_numpy())
+        else:
+            self._chi2Data = self._copyRawData()
+
+        # ### NOT WORKING
+        # if self.freqRange:
+        #     # print(self._rawData[0][3])
+        #     self._chi2Data = []
+        #     for k, data_1 in enumerate(self._rawData): 
+        #         for kk, data_2 in enumerate(self._rawData[k]): 
+        #             if self._rawData[k][0][:2] in ['v2', '|v']: 
+        #                 if kk==0: 
+        #                     self._chi2Data.append([self._rawData[k][0]]) 
+        #                 else: 
+        #                     tmp_ = pd.DataFrame(self._rawData[k][kk]).fillna(np.inf).to_numpy()
+        #                     freq_ = np.sqrt(self._rawData[k][1]**2+self._rawData[k][2]**2)/self._rawData[k][3] *1.e6
+        #                     tmp = np.where((freq_<self.freqRange[1])*(freq_>self.freqRange[0]), tmp_, np.nan)
+        #                     # tmp = pd.DataFrame(tmp)
+        #                     # tmp = tmp.dropna(axis=1)
+        #                     # tmp = tmp.replace([np.inf,-np.inf], np.nan)
+        #                     self._chi2Data[k] = self._chi2Data[k][tmp]
+        #             if self._rawData[k][0][:2] in ['t3','cp','ic']: 
+        #                 if kk==0: 
+        #                     self._chi2Data.append([self._rawData[k][0]])  
+        #                 else: 
+        #                     tmp_ = pd.DataFrame(self._rawData[k][kk]).fillna(np.inf).to_numpy()
+        #                     tmp = np.where((self._rawData[k][5]<self.freqRange[1])*(self._rawData[k][5]>self.freqRange[0]), tmp_, np.nan)
+        #                     tmp = pd.DataFrame(tmp)
+        #                     tmp = tmp.dropna(axis=1)
+        #                     tmp = tmp.replace([np.inf,-np.inf], np.nan)
+        #                     self._chi2Data[k].append(tmp.to_numpy())
+        # else:
+        #     self._chi2Data = self._copyRawData()
+
+            
 
         if not removeCompanion is None:
             tmp = {k:removeCompanion[k] for k in removeCompanion.keys()}
@@ -1899,7 +2316,18 @@ class Open:
         if self._dataheader!={}:
             print('found injected companion at', self._dataheader)
 
-        self.fitUD()
+        if 'diam*' in doNotFit: ### Alex
+            self.diam = doNotFit['diam*']
+
+        self.doNotFit = doNotFit  ### Alex
+
+        self.fitUD(corrSpec=corrSpec)
+        # Recompute UD chi2 with the same normalization
+        # used for the binary models (mean generalized chi2).
+        paramUD = {'x': 0.0,'y': 0.0,'f': 0.0,'diam*': self.diam,'alpha*': self.alpha}
+        for ins, dw in self.dwavel.items():
+            paramUD['dwavel;' + ins] = dw
+        self.chi2_UD = _chi2Func(paramUD, self._chi2Data, self.observables, self.instruments, corrSpec=corrSpec)
         if self.chi2_UD ==0:
             print(' >>> chi2_UD==0 ???, setting it to 1.')
             self.chi2_UD =1
@@ -1907,8 +2335,8 @@ class Open:
                                     'ediam':self.ediam,
                                     'chi2':self.chi2_UD}
 
-        X = np.linspace(-self.rmax, self.rmax, N)
-        Y = np.linspace(-self.rmax, self.rmax, N)
+        # X = np.linspace(-self.rmax, self.rmax, N)
+        # Y = np.linspace(-self.rmax, self.rmax, N)
         # if self.observables==['v2']:
         #     X = np.linspace(0.0, self.rmax, N/2)
         # XY = []
@@ -1917,15 +2345,29 @@ class Open:
         #         XY.append((x, y))
         # self.Nfits = np.sum((X[:,None]**2+Y[None,:]**2>=self.rmin**2)*
         #                     (X[:,None]**2+Y[None,:]**2<=self.rmax**2))
+        
 
-        R = np.linspace(self.rmin**(1/beta), self.rmax**(1/beta),
+        ### Alex
+        if region:
+            self.rmin = 0
+            gridWidth = region[2]
+            Xc = region[0]
+            Yc = region[1]
+            Rc = np.sqrt(Xc**2 + Yc**2)
+            self.rmax = Rc + gridWidth
+            R = np.linspace(0**(1/beta), gridWidth**(1/beta),
+                        int(gridWidth/step+1))**beta
+        else:
+            Xc, Yc = 0, 0
+            R = np.linspace(self.rmin**(1/beta), self.rmax**(1/beta),
                     int((self.rmax-self.rmin)/step+1))**beta
+            
         XY = []
         for i,r in enumerate(R):
             n = max(4, int(2*np.pi*r/np.gradient(R)[i]))
             for t in np.linspace(0, 2*np.pi, n+1)[:-1]:
                 if not (self.observables==['v2'] and np.cos(t)<0):
-                    XY.append((r*np.cos(t), r*np.sin(t)))
+                    XY.append((r*np.cos(t)+Xc, r*np.sin(t)+Yc))
 
         self.allFits, self._prog = [{} for k in range(len(XY))], 0.0
         self._progTime = [time.time(), time.time()]
@@ -1956,47 +2398,76 @@ class Open:
                 return
         else:
             print('')
-        print('')
+
         # -- parallel on N-1 cores
         p = self._pool()
         k = 0
         #t0 = time.time()
         params = []
         t0 = time.time()
+        
         for x,y in XY:
+            # if not region: ###ALEX
             if x**2+y**2>=self.rmin**2 and x**2+y**2<=self.rmax**2:
-                tmp={'diam*': 0.0, 'f':fratio, 'x':x, 'y':y, '_k':k,
-                     'alpha*':self.alpha}
-                for _k in self.dwavel.keys():
-                    tmp['dwavel;'+_k] = self.dwavel[_k]
-                tmp.update(addParam)
-                params.append(tmp)
-                if p is None:
-                    # -- single thread:
-                    self._cb_fitFunc(_fitFunc(params[-1], self._chi2Data,
-                                              self.observables, self.instruments,
-                                              None, doNotFit))
-                else:
-                    # -- multiple threads:
-                    p.apply_async(_fitFunc, (params[-1], self._chi2Data,
-                                             self.observables, self.instruments,
-                                             None, doNotFit),
-                                             callback=self._cb_fitFunc)
-                k += 1
+                tmp={'diam*': self.diam if 'diam*' not in doNotFit.keys() else doNotFit['diam*'],
+                        'f':fratio if 'f' not in doNotFit.keys() else doNotFit['f'] , 'x':x, 'y':y, '_k':k,  ### Alex
+                        'alpha*':self.alpha}
+                # else:
+                    # pass
+            # else:
+            #     tmp={'diam*': self.diam if 'diam*' not in doNotFit.keys() else doNotFit['diam*'],
+            #         'f':fratio if 'f' not in doNotFit.keys() else doNotFit['f'] , 'x':x, 'y':y, '_k':k,  ### Alex
+            #         'alpha*':self.alpha}
+            for _k in self.dwavel.keys():
+                tmp['dwavel;'+_k] = self.dwavel[_k]
+            tmp.update(addParam)
+            params.append(tmp)
+            if p is None:
+                # -- single thread:
+                self._cb_fitFunc(_fitFunc(params[-1], self._chi2Data, self.observables, self.instruments,
+                                          None, doNotFit, corrSpec=corrSpec))
+            else:
+                # -- multiple threads:
+                p.apply_async(_fitFunc, (params[-1], self._chi2Data,self.observables, self.instruments,
+                                         None, doNotFit, corrSpec),callback=self._cb_fitFunc)
+            k += 1
         if not p is None:
             p.close()
             p.join()
+
         print(' | grid of fit took %.1f seconds'%(time.time()-t0))
         print(' | Computing map of interpolated Chi2 minima')
 
         # -- keep only real fits
         self.allFits = list(filter(lambda x: x!={}, self.allFits))
+        # Number of valid measurements
+        nvalid = 0
+        for obs in self._chi2Data:
+            if (obs[0].split(';')[0] in self.observables and obs[0].split(';')[1] in self.instruments):
+                meas = np.asarray(obs[-2])
+                err = np.asarray(obs[-1])
+                valid = (np.isfinite(meas) &np.isfinite(err) &(err > 0))
+                nvalid += np.count_nonzero(valid)
+        # Convert reduced chi2 into mean chi2
+        for fit in self.allFits:
+            nfit = len(fit['fitOnly'])
+            # Preserve the original reduced chi2
+            fit['chi2_reduced'] = fit['chi2']
+            # chi2_mean = chi2_reduced * (N - Nfit) / N
+            fit['chi2'] *= (nvalid - nfit) / nvalid
+
         for i,f in enumerate(self.allFits):
             f['init'] = params[i]
         # -- keep only fits within range
-        self.allFits = list(filter(lambda x: (x['best']['x']**2+x['best']['y']**2)>=self.rmin**2 and
+        if not region: ###ALEX
+            self.allFits = list(filter(lambda x: (x['best']['x']**2+x['best']['y']**2)>=self.rmin**2 and
                                              (x['best']['x']**2+x['best']['y']**2)<=self.rmax**2, self.allFits))
-
+        else:
+            self.allFits = list(filter(lambda x: x['best']['x']>=Xc-gridWidth and
+                                                  x['best']['x']<=Xc+gridWidth and
+                                                  x['best']['y']>=Yc-gridWidth and
+                                                  x['best']['y']<=Yc+gridWidth, self.allFits))
+        
         for i, f in enumerate(self.allFits):
             f['best']['f'] = np.abs(f['best']['f'])
             if 'diam*' in f['best'].keys():
@@ -2044,33 +2515,67 @@ class Open:
             plt.legend()
 
         # -- count number of unique minima, start with first one, add N sigma:
+        # allMin = [self.allFits[0]]
+        # allMin[0]['nsigma'] =  _nSigmas(self.chi2_UD,  allMin[0]['chi2'], self.ndata()-1)
+        # for f in self.allFits:
+        #     chi2 = []
+        #     for a in allMin:
+        #         tmp, n = 0., 0.
+        #         for k in ['x', 'y', 'f', 'diam']:
+        #             if k in f['uncer'].keys() and k in a['uncer'].keys() and\
+        #                     f['uncer'][k]!=0 and a['uncer'][k]!=0:
+        #                 if k == 'f':
+        #                     tmp += (f['best'][k]-a['best'][k])**2/(0.01)**2
+        #                 elif k == 'diam':
+        #                     tmp += (f['best'][k]-a['best'][k])**2/(0.1*self.minSpatialScale)**2
+        #                 else: # -- for x and y
+        #                     tmp += (f['best'][k]-a['best'][k])**2/(0.5*self.minSpatialScale)**2
+        #                 n += 1.
+        #         tmp /= n
+        #         chi2.append(tmp)
+        #     if not any([c<=1 for c in chi2]) and \
+        #             (f['best']['x']**2+f['best']['y']**2>=self.rmin**2) and \
+        #             (f['best']['x']**2+f['best']['y']**2<=self.rmax**2):
+        #         allMin.append(f)
+        #         allMin[-1]['nsigma'] = _nSigmas(self.chi2_UD,  allMin[-1]['chi2'], self.ndata()-1)
+        #         try:
+        #             allMin[-1]['best']['f'] = np.abs(allMin[-1]['best']['f'])
+        #         except:
+        #             pass
+        # 
+        ### Alex
+        # widgets=[progressbar.Bar(marker='='),' (', progressbar.AbsoluteETA(), ') ',]
+        # bar = progressbar.ProgressBar(max_value=len(self.allFits), widgets=widgets)
         allMin = [self.allFits[0]]
-        allMin[0]['nsigma'] =  _nSigmas(self.chi2_UD,  allMin[0]['chi2'], self.ndata()-1)
-        for f in self.allFits:
+        allMin[0]['nsigma'] =  _nSigmas(self.chi2_UD,  allMin[0]['chi2'], self.ndata()-1)             
+        for i, f in enumerate(self.allFits):
+            # bar.update(i+1)
             chi2 = []
-            for a in allMin:
-                tmp, n = 0., 0.
-                for k in ['x', 'y', 'f', 'diam']:
-                    if k in f['uncer'].keys() and k in a['uncer'].keys() and\
-                            f['uncer'][k]!=0 and a['uncer'][k]!=0:
-                        if k == 'f':
-                            tmp += (f['best'][k]-a['best'][k])**2/(0.01)**2
-                        elif k == 'diam':
-                            tmp += (f['best'][k]-a['best'][k])**2/(0.1*self.minSpatialScale)**2
-                        else: # -- for x and y
-                            tmp += (f['best'][k]-a['best'][k])**2/(0.5*self.minSpatialScale)**2
-                        n += 1.
-                tmp /= n
-                chi2.append(tmp)
-            if not any([c<=1 for c in chi2]) and \
-                    f['best']['x']**2+f['best']['y']**2>=self.rmin**2 and \
-                    f['best']['x']**2+f['best']['y']**2<=self.rmax**2:
-                allMin.append(f)
-                allMin[-1]['nsigma'] = _nSigmas(self.chi2_UD,  allMin[-1]['chi2'], self.ndata()-1)
-                try:
-                    allMin[-1]['best']['f'] = np.abs(allMin[-1]['best']['f'])
-                except:
-                    pass
+            if (f['best']['x']**2+f['best']['y']**2>=self.rmin**2) and \
+                    (f['best']['x']**2+f['best']['y']**2<=self.rmax**2):
+                for a in allMin:
+                    tmp, n = 0., 0.
+                    for k in ['x', 'y', 'f', 'diam']:
+                        if k in f['uncer'].keys() and k in a['uncer'].keys() and\
+                                f['uncer'][k]!=0 and a['uncer'][k]!=0:
+                            if k == 'f':
+                                tmp += (f['best'][k]-a['best'][k])**2/(0.01)**2
+                            elif k == 'diam':
+                                tmp += (f['best'][k]-a['best'][k])**2/(0.1*self.minSpatialScale)**2
+                            else: # -- for x and y
+                                tmp += (f['best'][k]-a['best'][k])**2/(0.5*self.minSpatialScale)**2
+                            n += 1.
+                    tmp /= n
+                    chi2.append(tmp)
+                if not any([c<=1 for c in chi2]):
+                    allMin.append(f)
+                    allMin[-1]['nsigma'] = _nSigmas(self.chi2_UD,  allMin[-1]['chi2'], self.ndata()-1)
+                    try:
+                        allMin[-1]['best']['f'] = np.abs(allMin[-1]['best']['f'])
+                    except:
+                        pass
+            else:
+                pass
 
         if self.observables==['v2']:
             # -- symetric
@@ -2088,6 +2593,7 @@ class Open:
                 if d >0.1**2:
                     _allMin.append(tmp)
             allMin = allMin+_allMin
+
         result['internal']['all minima'] = allMin
 
         # -- is the grid to wide?
@@ -2099,20 +2605,25 @@ class Open:
                                 np.percentile([f['dist'] for f in self.allFits], 50),
                                 np.percentile([f['dist'] for f in self.allFits], 90),))
 
+        print(' | grid step was %.1f mas'%step)
         self.Nopt = self.rmax/np.nanmedian([f['dist'] for f in self.allFits])*np.sqrt(2)
         self.Nopt = max(np.sqrt(2*len(allMin)), self.Nopt)
         self.Nopt = int(np.ceil(self.Nopt))
         self.stepOptFitMap = 2*self.rmax/self.Nopt
         result['internal']['optimum step'] = self.stepOptFitMap
         Naf = len(self.allFits)
-        if self.observables==['v2']:
-            Naf *= 2
+        # if self.observables==['v2']:
+        #     Naf *= 2
 
-        if len(allMin)/Naf>0.6 or\
-             2*self.rmax/float(N)*np.sqrt(2)/2 > np.percentile([f['dist'] for f in self.allFits], 66):
-            print(' > WARNING, grid is too wide!!!', end=' ')
+        # if len(allMin)/Naf>0.6 or\
+        #      2*np.sqrt(self.rmax**2-self.rmin**2)/float(N)*np.sqrt(2)/2 > np.percentile([f['dist'] for f in self.allFits], 66):
+        print(' | %.1f fit per minima with step %.2f'%(Naf/len(allMin), step))
+        print(' | minima density: %.1f mas'%np.sqrt(np.pi*(self.rmax**2-self.rmin**2)/len(allMin)))
+        if Naf/len(allMin)<1.5:
+            print(' > WARNING, grid may be too wide!', end=' ')
             print('--> try step=%4.2fmas'%(self.stepOptFitMap))
             reliability = 'unreliable'
+        
         elif N>1.2*self.Nopt:
             print(' | current grid step (%4.2fmas) is too fine!!!'%(2*self.rmax/float(N)),end=' ')
             print('--> %4.2fmas should be enough'%(self.stepOptFitMap))
@@ -2127,8 +2638,8 @@ class Open:
 
         # == plot chi2 min map:
         # -- limited in 32 but, hacking something dirty:
-        Nx = 2*len(R)+1
-        Ny = 2*len(R)+1
+        Nx = 2*int(self.rmax/step)+1
+        Ny = 2*int(self.rmax/step)+1
         if len(allMin)**2*Nx*Ny >= sys.maxsize:
             # -- interpolation grid is too large
             Nx = int(np.sqrt(sys.maxsize/(len(allMin)**2)))-1
@@ -2137,14 +2648,20 @@ class Open:
         # print('### DEBUG:', sys.maxsize, len(allMin)**2*Nx*Ny,end=' ')
         # print(len(allMin)**2*Nx*Ny < sys.maxsize)
 
-        dx = (R[1]-R[0]+np.diff(R)[0])/Nx
-        dy = (R[1]-R[0]+np.diff(R)[0])/Ny
-
-        _X, _Y = np.meshgrid(np.linspace(X[0]-np.diff(X)[0]/2.,
-                                         X[-1]+np.diff(X)[0]/2., Nx),
-                             np.linspace(Y[0]-np.diff(Y)[0]/2.,
-                                         Y[-1]+np.diff(Y)[0]/2., Ny))
-
+        ### Alex
+        if region:
+            X = np.linspace(Xc-gridWidth, Xc+gridWidth, N)
+            Y = np.linspace(Yc-gridWidth, Yc+gridWidth, N)
+        else:
+            X = np.linspace(-self.rmax, self.rmax, N)
+            Y = np.linspace(-self.rmax, self.rmax, N)
+        
+        _x = np.linspace(X[0]-np.diff(X)[0]/2., X[-1]+np.diff(X)[0]/2., Nx)
+        _y = np.linspace(Y[0]-np.diff(Y)[0]/2., Y[-1]+np.diff(Y)[0]/2., Ny)
+        _X, _Y = np.meshgrid(_x, _y)
+        dx = np.mean(np.diff(_x))
+        dy = np.mean(np.diff(_y))
+        
         print(' | Rbf interpolating: %d points -> %d pixels map'%(len(allMin), Nx*Ny))
         if CONFIG['chi2 scale']!='auto':
             chi2Scale = CONFIG['chi2 scale']
@@ -2163,8 +2680,10 @@ class Open:
             rbf = scipy.interpolate.Rbf([x['best']['x'] for x in allMin],
                                         [x['best']['y'] for x in allMin],
                                         [x['chi2'] for x in allMin],
-                                        function='linear')
+                                        function='linear')        
         _Z = rbf(_X, _Y)
+        
+        self.interpolatedMap = {'X': _X, 'Y': _Y, 'N':int(np.ceil(2*self.rmax/step)), 'dx':dx, 'dy':dy}   ### ALEX
 
         # -- http://www.aanda.org/articles/aa/pdf/2011/11/aa17719-11.pdf section 3.2
         if chi2Scale=='log':
@@ -2172,20 +2691,29 @@ class Open:
             _Z[_X**2+_Y**2>self.rmax**2] = np.log10(self.chi2_UD)
             n_sigma = _nSigmas(self.chi2_UD, 10**_Z, self.ndata()-1)
             result['internal']['chi2 map'] = {'X':_X, 'Y':_Y, 'chi2':10**_Z}
+            self.interpolatedMap['chi2'] = _Z-np.log10(self.chi2_UD)   ### ALEX
         else:
             _Z[_X**2+_Y**2<self.rmin**2] = self.chi2_UD
             _Z[_X**2+_Y**2>self.rmax**2] = self.chi2_UD
             n_sigma = _nSigmas(self.chi2_UD, _Z, self.ndata()-1)
             result['internal']['nsigma map'] = {'X':_X, 'Y':_Y, 'chi2':n_sigma}
+            self.interpolatedMap['chi2'] = _Z/self.chi2_UD   ### ALEX
 
-        if not fig is None:
+        self.interpolatedMap['nsigma'] = n_sigma
+
+        if fig is not None:
             plt.close(fig)
+            if plotNSigmaOnly:
+                figsize = (5.5,4.5)
+            else:
+                figsize = (12/1.2,5.5/1.2)
+
             if CONFIG['suptitle']:
-                plt.figure(fig, figsize=(12/1.2,5.5/1.2))
+                plt.figure(fig, figsize=figsize)
                 plt.subplots_adjust(left=0.1, right=0.99, bottom=0.1, top=0.78,
                                     wspace=0.2, hspace=0.2)
             else:
-                plt.figure(fig, figsize=(12/1.2,5./1.2))
+                plt.figure(fig, figsize=figsize)
                 plt.subplots_adjust(left=0.1, right=0.99, bottom=0.1, top=0.9,
                                     wspace=0.2, hspace=0.2)
 
@@ -2199,56 +2727,98 @@ class Open:
             if CONFIG['suptitle']:
                 plt.suptitle(title, fontsize=10, fontweight='bold')
 
-            ax1 = plt.subplot(1,2,1)
-            if chi2Scale=='log':
-                plt.title('log10[$\chi^2$ best fit / $\chi^2_{UD}$]')
-                plt.pcolormesh(_X,#-dx,
-                               _Y,#-dy,
-                               _Z-np.log10(self.chi2_UD), cmap=CONFIG['color map']+'_r')
+            if not plotNSigmaOnly: ### Alex
+                ax1 = plt.subplot(1,2,1)
+                if chi2Scale=='log':
+                    if CONFIG['suptitle']:   ### Alex
+                        plt.title('log10[$\chi^2$ best fit / $\chi^2_{UD}$]')
+                    plt.pcolormesh(_X-dx/2,
+                                _Y-dy/2,
+                                _Z-np.log10(self.chi2_UD), cmap=CONFIG['color map'],
+                                shading='auto') ### Alex (to avoid new matplotlib warning)
+                else:
+                    if CONFIG['suptitle']:   ### Alex
+                        plt.title(r'$\chi^2$ best fit / $\chi^2_{UD}$')
+                    plt.pcolormesh(_X-dx/2,
+                                _Y-dy/2,
+                                _Z/self.chi2_UD, cmap=CONFIG['color map'],
+                                shading='auto') ### Alex (to avoid new matplotlib warning)
+
+                plt.plot(0,0, '*y', ms=10) ### Alex
+
+                plt.colorbar(format='%0.2f', fraction=0.046, pad=0.04)
+                
+                # if reliability=='unreliable':   ### ALEX
+                #     plt.text(0,0,'!! UNRELIABLE !!', color='r', size=30, alpha=0.5,
+                #              ha='center', va='center', rotation=45)
+                #     plt.text(self.rmax/3,self.rmax/3,'!! UNRELIABLE !!', color='r',
+                #             size=30, alpha=0.5, ha='center', va='center', rotation=45)
+                #     plt.text(-self.rmax/3,-self.rmax/3,'!! UNRELIABLE !!', color='r',
+                #             size=30, alpha=0.5, ha='center', va='center', rotation=45)
+                for i, f in enumerate(self.allFits):
+                    plt.plot([f['best']['x'], f['init']['x']],
+                            [f['best']['y'], f['init']['y']], '-y',
+                            alpha=0.3, linewidth=2)
+                # plt.xlabel(r'E $\leftarrow\, \Delta \alpha$ (mas)')
+                # plt.ylabel(r'$\Delta \delta\, \rightarrow$ N (mas)')
+                plt.xlabel(r'$\Delta \alpha$ (mas)')                    ### Alex
+                plt.ylabel(r'$\Delta \delta$ (mas)')                    ### Alex
+            
+                if region:
+                    plt.xlim(Xc-gridWidth, Xc+gridWidth)
+                    plt.ylim(Yc-gridWidth, Yc+gridWidth)
+
+                else:
+                    plt.xlim(self.rmax-0.5*self.rmax/float(N), -self.rmax+0.5*self.rmax/float(N))
+                    plt.ylim(-self.rmax+0.5*self.rmax/float(N), self.rmax-0.5*self.rmax/float(N))
+                
+                ax1.set_aspect('equal',)# 'datalim')
+
+                ax2 = plt.subplot(1,2,2, sharex=ax1, sharey=ax1)
+                # if CONFIG['chi2 scale']=='log':
+                #     plt.title('log10[n$\sigma$] of detection')
+                #     plt.pcolormesh(_X-0.5*self.rmax/float(N), _Y-0.5*self.rmax/float(N),
+                #                    np.log10(n_sigma), cmap=CONFIG['color map'], vmin=0)
+                # else:
+                if CONFIG['suptitle']:   ### Alex
+                    plt.title('n$\sigma$ of detection')
+                
+                plt.pcolormesh(_X-dx/2,
+                            _Y-dy/2,
+                            n_sigma, cmap=CONFIG['color map'], vmin=0,
+                                shading='auto') 
+
+                plt.colorbar(format='%0.2f', fraction=0.046, pad=0.04)
+                plt.plot(0,0, '*y', ms=10) ### Alex
+                ax2.set_aspect('equal') ### Alex
+
+                # if reliability=='unreliable':   ### ALEX
+                #     plt.text(0,0,'!! UNRELIABLE !!', color='r', size=30, alpha=0.5,
+                #              ha='center', va='center', rotation=45)
+                #     plt.text(self.rmax/2,self.rmax/2,'!! UNRELIABLE !!', color='r',
+                #             size=30, alpha=0.5, ha='center', va='center', rotation=45)
+                #     plt.text(-self.rmax/2,-self.rmax/2,'!! UNRELIABLE !!', color='r',
+                #             size=30, alpha=0.5, ha='center', va='center', rotation=45)
             else:
-                plt.title('$\chi^2$ best fit / $\chi^2_{UD}$')
-                plt.pcolormesh(_X,#-dx,
-                               _Y,#-dy,
-                               _Z/self.chi2_UD, cmap=CONFIG['color map']+'_r')
+                ax1 = plt.subplot(1,1,1)
+                if CONFIG['suptitle']:   ### Alex
+                    plt.title('n$\sigma$ of detection')
+                
+                plt.pcolormesh(_X-dx/2,
+                            _Y-dy/2,
+                            n_sigma, cmap=CONFIG['color map'], vmin=0,
+                                shading='auto') 
 
-            plt.colorbar(format='%0.2f')
-            if reliability=='unreliable':
-                plt.text(0,0,'!! UNRELIABLE !!', color='r', size=30, alpha=0.5,
-                         ha='center', va='center', rotation=45)
-                plt.text(self.rmax/3,self.rmax/3,'!! UNRELIABLE !!', color='r',
-                        size=30, alpha=0.5, ha='center', va='center', rotation=45)
-                plt.text(-self.rmax/3,-self.rmax/3,'!! UNRELIABLE !!', color='r',
-                        size=30, alpha=0.5, ha='center', va='center', rotation=45)
-            for i, f in enumerate(self.allFits):
-                plt.plot([f['best']['x'], f['init']['x']],
-                         [f['best']['y'], f['init']['y']], '-y',
-                         alpha=0.3, linewidth=2)
-            plt.xlabel(r'E $\leftarrow\, \Delta \alpha$ (mas)')
+                plt.colorbar(format='%0.2f', fraction=0.046, pad=0.04)
+                plt.plot(0,0, '*y', ms=10) ### Alex
+                if region:
+                    plt.xlim(Xc-gridWidth, Xc+gridWidth)
+                    plt.ylim(Yc-gridWidth, Yc+gridWidth)
 
-            plt.ylabel(r'$\Delta \delta\, \rightarrow$ N (mas)')
-            plt.xlim(self.rmax-0.5*self.rmax/float(N), -self.rmax+0.5*self.rmax/float(N))
-            plt.ylim(-self.rmax+0.5*self.rmax/float(N), self.rmax-0.5*self.rmax/float(N))
-            ax1.set_aspect('equal',)# 'datalim')
+                else:
+                    plt.xlim(self.rmax-0.5*self.rmax/float(N), -self.rmax+0.5*self.rmax/float(N))
+                    plt.ylim(-self.rmax+0.5*self.rmax/float(N), self.rmax-0.5*self.rmax/float(N))
 
-            ax2 = plt.subplot(1,2,2, sharex=ax1, sharey=ax1)
-            # if CONFIG['chi2 scale']=='log':
-            #     plt.title('log10[n$\sigma$] of detection')
-            #     plt.pcolormesh(_X-0.5*self.rmax/float(N), _Y-0.5*self.rmax/float(N),
-            #                    np.log10(n_sigma), cmap=CONFIG['color map'], vmin=0)
-            # else:
-            plt.title('n$\sigma$ of detection')
-            plt.pcolormesh(_X,#-dx,
-                           _Y,#-dy,
-                           n_sigma, cmap=CONFIG['color map'], vmin=0)
-            plt.colorbar(format='%0.2f')
-
-            if reliability=='unreliable':
-                plt.text(0,0,'!! UNRELIABLE !!', color='r', size=30, alpha=0.5,
-                         ha='center', va='center', rotation=45)
-                plt.text(self.rmax/2,self.rmax/2,'!! UNRELIABLE !!', color='r',
-                        size=30, alpha=0.5, ha='center', va='center', rotation=45)
-                plt.text(-self.rmax/2,-self.rmax/2,'!! UNRELIABLE !!', color='r',
-                        size=30, alpha=0.5, ha='center', va='center', rotation=45)
 
         # --
         nsmax = np.max([a['nsigma'] for a in allMin])
@@ -2257,48 +2827,66 @@ class Open:
         if self.observables==['v2']:
             _allMin = list(filter(lambda z: z['best']['x']>=0, allMin))
             allMin2 = [_allMin[i] for i in np.argsort([c['chi2'] for c in _allMin])[:showNmin]]
+            
+        if type(nbDetect)==list:        ### Alex
+            allMin2 = [allMin[i] for i in np.argsort([c['chi2'] for c in allMin])[:nbDetect[0]]]
+        else:
+            allMin2 = [allMin[i] for i in np.argsort([c['chi2'] for c in allMin])[nbDetect-1:nbDetect]]
+
+        self.interpolatedMap['allMin2'] = []
 
         for ii, i in enumerate(np.argsort([x['chi2'] for x in allMin2])):
-            if ii==0:
-                # -- best fit
-                result['result']['best fit'] = allMin2[i]
-                if '_k' in result['result']['best fit']['best']:
-                    result['result']['best fit']['best'].pop('_k')
-                    result['result']['best fit']['uncer'].pop('_k')
-                bestNsigma=allMin2[i]['nsigma']
 
-            print(' | BEST FIT %d: chi2=%5.2f'%(ii, allMin2[i]['chi2']))
-            allMin2[i]['best']['f'] = np.abs(allMin2[i]['best']['f'] )
-            keys = list(allMin2[i]['best'].keys())
-            if '_k' in keys:
-                keys.remove('_k')
+            if np.abs(allMin2[i]['best']['f']) <=105.:  ### Alex
 
-            for _k in keys:
-                if _k.startswith('dwavel'):
-                    keys.remove(_k)
-            keys = sorted(keys)
+                if ii==0:
+                    # -- best fit
+                    result['result']['best fit'] = allMin2[i]
+                    if '_k' in result['result']['best fit']['best']:
+                        result['result']['best fit']['best'].pop('_k')
+                        result['result']['best fit']['uncer'].pop('_k')
+                    bestNsigma=allMin2[i]['nsigma']
 
-            for s in keys:
-                if s in allMin2[i]['uncer'].keys() and allMin2[i]['uncer'][s]>0:
-                    print(' | %6s='%s, '%8.4f +- %6.4f [%s]'%(allMin2[i]['best'][s],
-                                                     allMin2[i]['uncer'][s], paramUnits(s)))
-                else:
-                    print(' | %6s='%s, '%8.4f [%s]'%(allMin2[i]['best'][s], paramUnits(s)))
+                    print(' | BEST FIT %d: chi2=%.4f'%(ii, allMin2[i]['chi2']))
+                    allMin2[i]['best']['f'] = np.abs(allMin2[i]['best']['f'] )
+                    keys = list(allMin2[i]['best'].keys())
+                    if '_k' in keys:
+                        keys.remove('_k')
+
+                    for _k in keys:
+                        if _k.startswith('dwavel'):
+                            keys.remove(_k)
+                    keys = sorted(keys)
+
+                    for s in keys:
+                        if s in allMin2[i]['uncer'].keys() and allMin2[i]['uncer'][s]>0:
+                            print(' | %6s='%s, '%8.4f +- %6.4f [%s]'%(allMin2[i]['best'][s],
+                                                             allMin2[i]['uncer'][s], paramUnits(s)))
+                        else:
+                            print(' | %6s='%s, '%8.4f [%s]'%(allMin2[i]['best'][s], paramUnits(s)))
+                    
             # -- add sep and PA
             sep = np.sqrt(allMin2[i]['best']['x']**2 + allMin2[i]['best']['y']**2)
             PA = np.arctan2(allMin2[i]['best']['x'], allMin2[i]['best']['y'])
-            print(' %6s= %8.4fmas'%('sep', sep))
-            print(' %6s= %8.4fdeg'%('PA', PA*180/np.pi))
+            print(' | for information: ')
+            print(' | %6s= %8.4fmas'%(' sep', sep))
+            print(' | %6s= %8.4fdeg'%(' PA', PA*180/np.pi))
 
             # -- http://www.aanda.org/articles/aa/pdf/2011/11/aa17719-11.pdf section 3.2
             print(' | chi2r_UD=%4.2f, chi2r_BIN=%4.2f, NDOF=%d'%(self.chi2_UD,
                                                                  allMin2[i]['chi2'],
                                                                  self.ndata()-1),end=' ')
-            print('-> n sigma: %5.2f (assumes uncorr data)'%allMin2[i]['nsigma'])
+            if allMin2[i]['nsigma']>8.:
+                print('-> n sigma: %5.0f (assumes uncorr data)'%allMin2[i]['nsigma'])
+            else:
+                print('-> n sigma: %5.2f (assumes uncorr data)'%allMin2[i]['nsigma'])
+
             try:
                 _dpfit_dispCor(allMin2[i])
             except:
                 print('cannot display correlation matrix')
+
+            self.interpolatedMap['allMin2'].append(allMin2[i])
 
             x0 = allMin2[i]['best']['x']
             ex0 = allMin2[i]['uncer']['x']
@@ -2308,30 +2896,52 @@ class Open:
             ef0 = allMin2[i]['uncer']['f']
             s0 = allMin2[i]['nsigma']
 
-            if not fig is None:
-                fs = max(int(12*s0/bestNsigma), 6)
+            if fig is not None:
+                try:   ### Alex
+                    fs = max(int(12*s0/bestNsigma), 6)
+                except:
+                    fs = 6
                 # -- draw cross hair
-                for ax in [ax1, ax2]:
-                    ax.plot([x0, x0], [y0-0.05*self.rmax, y0-0.1*self.rmax], '-r',
+                if not plotNSigmaOnly: ### Alex
+                    for ax in [ax1, ax2]:
+                        ax.plot([x0, x0], [y0-0.05*self.rmax, y0-0.1*self.rmax], '-r',
+                                alpha=fs/12, linewidth=fs/4)
+                        ax.plot([x0, x0], [y0+0.05*self.rmax, y0+0.1*self.rmax], '-r',
+                                alpha=fs/12, linewidth=fs/4)
+                        ax.plot([x0-0.05*self.rmax, x0-0.1*self.rmax], [y0, y0], '-r',
+                                alpha=fs/12, linewidth=fs/4)
+                        ax.plot([x0+0.05*self.rmax, x0+0.1*self.rmax], [y0, y0], '-r',
+                                alpha=fs/12, linewidth=fs/4)
+                    # ax1.text(x0, y0, r'%.2e'%(allMin[i]['chi2']/self.chi2_UD), color='r',
+                    #         va='bottom', ha='left', fontsize=fs)
+                    # if s0>8.:
+                    #     ax2.text(x0, y0, r' n$\sigma$>%3.1f'%s0, color='r',
+                    #         va='bottom', ha='left', fontsize=fs)
+                    # else:
+                    ax2.text(x0, y0, r'  %3.1f$\sigma$'%s0, color='r',
+                            va='bottom', ha='left', fontsize=fs)
+                else:
+                    ax1.plot([x0, x0], [y0-0.05*self.rmax, y0-0.1*self.rmax], '-r',
                             alpha=fs/12, linewidth=fs/4)
-                    ax.plot([x0, x0], [y0+0.05*self.rmax, y0+0.1*self.rmax], '-r',
+                    ax1.plot([x0, x0], [y0+0.05*self.rmax, y0+0.1*self.rmax], '-r',
                             alpha=fs/12, linewidth=fs/4)
-                    ax.plot([x0-0.05*self.rmax, x0-0.1*self.rmax], [y0, y0], '-r',
+                    ax1.plot([x0-0.05*self.rmax, x0-0.1*self.rmax], [y0, y0], '-r',
                             alpha=fs/12, linewidth=fs/4)
-                    ax.plot([x0+0.05*self.rmax, x0+0.1*self.rmax], [y0, y0], '-r',
+                    ax1.plot([x0+0.05*self.rmax, x0+0.1*self.rmax], [y0, y0], '-r',
                             alpha=fs/12, linewidth=fs/4)
-                # ax1.text(x0, y0, r'%.2e'%(allMin[i]['chi2']/self.chi2_UD), color='r',
-                #         va='bottom', ha='left', fontsize=fs)
-                ax2.text(x0, y0, r'%3.1f$\sigma$'%s0, color='r',
-                        va='bottom', ha='left', fontsize=fs)
+                    ax1.text(x0, y0, r'  %3.1f$\sigma$'%s0, color='r',
+                            va='bottom', ha='left', fontsize=fs)                    
 
-
-        if not fig is None:
-            plt.xlabel(r'E $\leftarrow\, \Delta \alpha$ (mas)')
-            plt.ylabel(r'$\Delta \delta\, \rightarrow$ N (mas)')
+        if fig is not None:
+            # plt.xlabel(r'E $\leftarrow\, \Delta \alpha$ (mas)')
+            # plt.ylabel(r'$\Delta \delta\, \rightarrow$ N (mas)')
+            plt.xlabel(r'$\Delta \alpha$ (mas)')            ### Alex
+            plt.ylabel(r'$\Delta \delta$ (mas)')            ### Alex
             #plt.xlim(self.rmax-self.rmax/float(N), -self.rmax+self.rmax/float(N))
             #plt.ylim(-self.rmax+self.rmax/float(N), self.rmax-self.rmax/float(N))
             #ax2.set_aspect('equal', 'datalim')
+            # ax2.set_aspect('equal') ### Alex
+
 
         # -- best fit parameters:
         j = np.argmin([x['chi2'] for x in self.allFits if x['best']['x']**2+x['best']['y']**2>=self.rmin**2])
@@ -2340,7 +2950,7 @@ class Open:
             self.bestFit['best'].pop('_k')
         self.bestFit['nsigma'] = _nSigmas(self.chi2_UD,  self.bestFit['chi2'], self.ndata()-1)
         self.bestFit['reliability'] = reliability
-        if not fig is None:
+        if fig is not None:
             self.plotModel(fig=fig+1)
 
         # -- compare with injected companion, if any
@@ -2379,10 +2989,11 @@ class Open:
 
         self.history.append(result)
         return
+            
 
-    def fitBoot(self, N=None, param=None, fig=2, fitAlso=None, doNotFit=[], useMJD=True,
+    def fitBoot(self, N=None, param=None, fig=2, fitAlso=None, doNotFit=[], useMJD=True, useBaselines=False,
                 monteCarlo=False, corrSpecCha=None, nSigmaClip=4.5, addCompanion=None,
-                removeCompanion=None):
+                removeCompanion=None, corrSpec=0.0): ### Alex
         """
         boot strap fitting around a single position. By default,
         the position is the best position found by fitMap. It can also been entered
@@ -2396,6 +3007,7 @@ class Open:
         - monteCarlo: uses a monte Carlo approches, rather than a statistical resampling:
             all data are considered but with random errors added. An additional dict can be added to describe
         """
+        
         result = {'call':{'method':'fitBoot'}, 'internal':{}, 'result':{}}
         if param is None:
             try:
@@ -2421,8 +3033,50 @@ class Open:
 
         result['call']['N'] = N
 
-        self._chi2Data = self._copyRawData()
+        # self._chi2Data = self._copyRawData()
 
+        ### Selecting wavelength range ### Alex
+        np.seterr(invalid='ignore')
+        if self.wlRange:
+            self._chi2Data = []
+            for k, data_1 in enumerate(self._rawData): 
+                for kk, data_2 in enumerate(self._rawData[k]): 
+                    if self._rawData[k][0][:2]=='v2': 
+                        if kk==0: 
+                            self._chi2Data.append([self._rawData[k][0]]) 
+                        else: 
+                            tmp_ = pd.DataFrame(self._rawData[k][kk]).fillna(np.inf).to_numpy()
+                            tmp = np.where((self._rawData[k][3]<self.wlRange[1])*(self._rawData[k][3]>self.wlRange[0]), tmp_, np.nan)
+                            tmp = pd.DataFrame(tmp)
+                            tmp = tmp.dropna(axis=1)
+                            tmp = tmp.replace([np.inf,-np.inf], np.nan)
+                            # print(tmp)
+                            self._chi2Data[k].append(tmp.to_numpy())
+                    if self._rawData[k][0][:2] in ['t3','cp','ic']: 
+                        if kk==0: 
+                            self._chi2Data.append([self._rawData[k][0]])  
+                        else: 
+                            tmp_ = pd.DataFrame(self._rawData[k][kk]).fillna(np.inf).to_numpy()
+                            tmp = np.where((self._rawData[k][5]<self.wlRange[1])*(self._rawData[k][5]>self.wlRange[0]), tmp_, np.nan)
+                            tmp = pd.DataFrame(tmp)
+                            tmp = tmp.dropna(axis=1)
+                            tmp = tmp.replace([np.inf,-np.inf], np.nan)
+                            # print(tmp)
+                            self._chi2Data[k].append(tmp.to_numpy())
+                    if self._rawData[k][0][:2]=='|v|': 
+                        if kk==0: 
+                            self._chi2Data.append([self._rawData[k][0]]) 
+                        else: 
+                            tmp_ = pd.DataFrame(self._rawData[k][kk]).fillna(np.inf).to_numpy()
+                            tmp = np.where((self._rawData[k][3]<self.wlRange[1])*(self._rawData[k][3]>self.wlRange[0]), tmp_, np.nan)
+                            tmp = pd.DataFrame(tmp)
+                            tmp = tmp.dropna(axis=1)
+                            tmp = tmp.replace([np.inf,-np.inf], np.nan)
+                            # print(tmp)
+                            self._chi2Data[k].append(tmp.to_numpy())
+        else:
+            self._chi2Data = self._copyRawData()
+            
         if not addCompanion is None:
             tmp = {k:addCompanion[k] for k in addCompanion.keys()}
             tmp['f'] = np.abs(tmp['f'])
@@ -2471,7 +3125,7 @@ class Open:
             tmp['dwavel;'+_k] = self.dwavel[_k]
         # -- reference fit (all data)
         refFit = _fitFunc(tmp, self._chi2Data, self.observables,
-                          self.instruments, fitAlso, doNotFit)
+                          self.instruments, fitAlso, doNotFit, corrSpec=corrSpec)
         print(' | ------------------------------------------')
         print(' | Reference Least Square Fit (all data):')
         print(' | chi2 = %.3f'%(refFit['chi2']))
@@ -2486,7 +3140,8 @@ class Open:
         result['internal']['fit all data'] = refFit
 
         res = {'fit':refFit}
-        res['MJD'] = self.allMJD.mean()
+        # res['MJD'] = self.allMJD.mean()
+        res['MJD'] = np.nanmean(self.allMJD) ### Alex
         p = self._pool()
 
         mjds = []
@@ -2498,22 +3153,37 @@ class Open:
             useMJD=False
         if useMJD:
             print(' | Boostrapping on %d MJDs: %.5f => %.5f'%(len(mjds),
-                    min(mjds), max(mjds)))
+                    np.nanmin(mjds), np.nanmax(mjds)))
+            if useBaselines:
+                print(' | Boostrapping also on %d baselines and %d triangles'%(self.NDataVIS,self.NDataT3))
+        else:
+            if useBaselines:
+                print(' | Boostrapping on %d baselines and %d triangles'%(self.NDataVIS,self.NDataT3))
+            else:
+                monteCarlo = True
+                print(' | Doing simple Monte Carlo')
 
         result['call']['useMJD'] = useMJD
         result['internal']['all MJD'] = mjds
 
         print('')
         t0 = time.time()
+        allMasks = []
         for i in range(N): # -- looping fits
             if useMJD:
                 selected = [mjds[np.random.randint(len(mjds))] for i in range(len(mjds))]
+            # if useBaselines:
+            #     idxVIS = list(np.random.randint(self.NDataVIS, size=self.NDataVIS))
+            #     idxT3 = list(np.random.randint(self.NDataT3, size=self.NDataT3))
+                
             tmp = {k:param[k] for k in param.keys()}
             for _k in self.dwavel.keys():
                 tmp['dwavel;'+_k] = self.dwavel[_k]
             tmp['_k'] = i
             # -- Bootstrap data:
             data = []
+            if useMJD:
+                allMasks.append(tuple(sorted(selected)))
             for d in self._chi2Data:
                 # -- for each data file
                 data.append([_d if i==0 else _d.copy() for i,_d in enumerate(d)]) # recreate a list of data
@@ -2524,38 +3194,98 @@ class Open:
                     else:
                         print('error! >> not implemented')
                         return
+
+                elif useMJD:
+                    # -- Bootstrap complete observations
+
+                    # First resample baselines/triangles, if requested
+                    if useBaselines:
+                        if 'v' in d[0].split(';')[0]:
+                            NDataVIS = len(data[-1][-1])
+                            idxVIS = np.random.randint(
+                                NDataVIS, size=NDataVIS
+                            )
+                            data[-1][1:] = [
+                                dd[idxVIS] for dd in d[1:]
+                            ]
+
+                        if 't3' in d[0].split(';')[0]:
+                            NDataT3 = len(data[-1][-1])
+                            idxT3 = np.random.randint(
+                                NDataT3, size=NDataT3
+                            )
+                            data[-1][1:] = [
+                                dd[idxT3] for dd in d[1:]
+                            ]
+
+                    # Count how often each MJD was selected.
+                    # Use the resampled MJD array if baselines
+                    # have also been resampled.
+                    mjd_array = np.asarray(data[-1][-3])
+                    errors = np.asarray(data[-1][-1], dtype=float)
+
+                    mask = np.zeros(errors.shape, dtype=float)
+
+                    for mjd in selected:
+                        mask += np.broadcast_to(
+                            np.abs(mjd_array - mjd) < 1e-8,
+                            errors.shape
+                        )
+
+                    # Bootstrap multiplicity m corresponds
+                    # to an uncertainty scaling of 1/sqrt(m).
+                    # Unselected data are marked invalid.
+                    new_errors = np.full(
+                        errors.shape, np.nan, dtype=float
+                    )
+
+                    valid = (
+                        (mask > 0) &
+                        np.isfinite(errors) &
+                        (errors > 0)
+                    )
+
+                    new_errors[valid] = (
+                        errors[valid] / np.sqrt(mask[valid])
+                    )
+
+                    data[-1][-1] = new_errors
                 else:
-                    # -- Bootstrapping:
-                    if useMJD:
-                        mask = np.zeros(d[-1].shape)
-                        for j in selected:
-                            mask[np.abs(d[-3]-j)<1e-8] += 1
-                    else:
-                        mask = np.random.rand(d[-1].shape[-1])
-                        mask = np.float_(mask>=1/3.) + np.float_(mask>=2/3.)
+                    # mask = np.random.rand(d[-1].shape[-1])
+                    # mask = np.float_(mask>=1/3.) + np.float_(mask>=2/3.)
+                    # # -- weight the error bars
+                    # # - chi2 = sum( ((yi-mi)/ei)**2 )/N
+                    # # - each data point's contribution goes as mask**2
+                    # # - hence we want sum(mask**2) = N
+                    # mask *= np.sqrt(mask.size/np.sum(mask**2))
+                    # mask[mask==0] = np.nan
+                    if useBaselines:
+                        if 'v' in d[0].split(';')[0]:
+                            NDataVIS = len(data[-1][-1])
+                            idxVIS = list(np.random.randint(NDataVIS, size=NDataVIS))
+                            data[-1][1:] = [dd[idxVIS] for dd in d[1:]]
+                        if 't3' in d[0].split(';')[0]:
+                            NDataT3 = len(data[-1][-1])
+                            idxT3 = list(np.random.randint(NDataT3, size=NDataT3))
+                            data[-1][1:] = [dd[idxT3] for dd in d[1:]]  
 
-                    # -- weight the error bars
-                    # - chi2 = sum( ((yi-mi)/ei)**2 )/N
-                    # - each data point's contribution goes as mask**2
-                    # - hence we want sum(mask**2) = N
-
-                    mask *= np.sqrt(mask.size/np.sum(mask**2))
-                    mask[mask==0] = np.nan
-
-                    if len(d[-1].shape)==2:
-                        data[-1][-1] = data[-1][-1]/mask[None,:]
-                    else:
-                        data[-1][-1] = data[-1][-1]/mask
+                    # if len(d[-1].shape)==2:
+                    #     data[-1][-1] = data[-1][-1]/mask[None,:]
+                    # else:
+                    #     data[-1][-1] = data[-1][-1]/mask
+                    # print('data',data[-1][-1])
+                    # print('mask',mask)
+                    data[-1][-1] = np.nan_to_num(data[-1][-1], nan=1e8)
+                      
 
             if p is None:
                 # -- single thread:
                 self._cb_fitFunc(_fitFunc(tmp, data, self.observables,
-                                          self.instruments, fitAlso, doNotFit))
+                                          self.instruments, fitAlso, doNotFit, corrSpec=corrSpec))
             else:
                 # -- multi thread:
                 p.apply_async(_fitFunc, (tmp, data, self.observables,
-                                self.instruments, fitAlso, doNotFit),
-                                        callback=self._cb_fitFunc)
+                                self.instruments, fitAlso, doNotFit, corrSpec), callback=self._cb_fitFunc)
         if not p is None:
             p.close()
             p.join()
@@ -2600,7 +3330,7 @@ class Open:
                          a['best']['y']!=param['y'] or
                          a['best']['f']!=param['f'] for a in self.allFits])
         lims = 16, 84
-        print(' | All fits:')
+        print(' | All fits [N=%d] 16, 50 and 84%% percentiles:'%len(x))
         print(' | x: %8.4f %8.4f %8.4f'%(np.percentile(x, 16),
                                          np.percentile(x, 50),
                                          np.percentile(x, 84)))
@@ -2614,14 +3344,14 @@ class Open:
                                          np.percentile(d, 50),
                                          np.percentile(d, 84)))
 
-        w = np.where((x <= np.median(x) + nSigmaClip*(np.percentile(x, lims[1])-np.median(x)))*
+        w = np.where(( x <= np.median(x) + nSigmaClip*(np.percentile(x, lims[1])-np.median(x)) )*
                      (x >= np.median(x) - nSigmaClip*(np.median(x)-np.percentile(x, lims[0])))*
                      (y <= np.median(y) + nSigmaClip*(np.percentile(y, lims[1])-np.median(y)))*
                      (y >= np.median(y) - nSigmaClip*(np.median(y)-np.percentile(y, lims[0])))*
-                     (f <= np.median(f) + nSigmaClip*(np.percentile(f, lims[1])-np.median(f)))*
-                     (f >= np.median(f) - nSigmaClip*(np.median(f)-np.percentile(f, lims[0])))*
-                     (d <= np.median(d) + nSigmaClip*(np.percentile(d, lims[1])-np.median(d)))*
-                     (d >= np.median(d) - nSigmaClip*(np.median(d)-np.percentile(d, lims[0])))*
+                     (f <= np.median(f) + nSigmaClip*np.round(np.percentile(f, lims[1])-np.median(f),10))* ### Alex
+                     (f >= np.median(f) - nSigmaClip*np.round(np.median(f)-np.percentile(f, lims[0]),10))* ### Alex
+                     (d <= np.median(d) + nSigmaClip*np.round(np.percentile(d, lims[1])-np.median(d),10))* ### Alex
+                     (d >= np.median(d) - nSigmaClip*np.round(np.median(d)-np.percentile(d, lims[0]),10))* ### Alex
                      test
                     )
         flag = np.ones(len(self.allFits), dtype=bool)
@@ -2633,7 +3363,7 @@ class Open:
         result['internal']['all fits'] = self.allFits
 
         print(' | %d fits ignored'%(len(x)-len(w[0])))
-        Nbins = int(np.sqrt(len(w[0])/2.5))
+        Nbins = int(np.sqrt(len(w[0])/2.5))+1
         ax = {}
         res['boot'] = {}
         res['ellipse'] = {}
@@ -2653,28 +3383,58 @@ class Open:
                 if i1<i2:
                     nSigma=1
                     # == bootstrapping error ellipse from covariance
-                    sA2 = np.std(X)**2
-                    sB2 = np.std(Y)**2
-                    sAB = (X-X.mean())*(Y-Y.mean())
-                    sAB = np.sum(sAB)/(len(sAB)-1)
-                    covd[k1][k1] = sA2
-                    covd[k2][k2] = sB2
-                    covd[k1][k2] = sAB
-                    covd[k2][k1] = sAB
-                    cord[k1][k1] = 1
-                    cord[k2][k2] = 1
-                    cord[k1][k2] = sAB/np.sqrt(sA2*sB2)
-                    cord[k2][k1] = sAB/np.sqrt(sA2*sB2)
+                    ### Antoine
+                    # sA2 = np.std(X)**2
+                    # sB2 = np.std(Y)**2
+                    # sAB = (X-X.mean())*(Y-Y.mean())
+                    # sAB = np.sum(sAB)/(len(sAB)-1)
+                    # covd[k1][k1] = sA2
+                    # covd[k2][k2] = sB2
+                    # covd[k1][k2] = sAB
+                    # covd[k2][k1] = sAB
+                    # cord[k1][k1] = 1
+                    # cord[k2][k2] = 1
+                    # cord[k1][k2] = sAB/np.sqrt(sA2*sB2)
+                    # cord[k2][k1] = sAB/np.sqrt(sA2*sB2)
+                    # print('covd', covd)
+                    # print('cord', cord)
 
-                    a = np.arctan2(2*sAB, (sB2-sA2))/2
-                    sMa = np.sqrt(1/2.*(sA2+sB2-np.sqrt((sA2-sB2)**2+4*sAB**2)))
-                    sma = np.sqrt(1/2.*(sA2+sB2+np.sqrt((sA2-sB2)**2+4*sAB**2)))
+                    # 
+                    # a = np.arctan2(2*sAB, (sB2-sA2))/2
+                    # sMa = np.sqrt(1/2.*(sA2+sB2-np.sqrt((sA2-sB2)**2+4*sAB**2)))
+                    # sma = np.sqrt(1/2.*(sA2+sB2+np.sqrt((sA2-sB2)**2+4*sAB**2)))
+                    # th = np.linspace(0,2*np.pi,100)
+                    # _x, _y = sMa*np.cos(th), sma*np.sin(th)
+                    # _x, _y = _x*np.cos(a)+_y*np.sin(a), _y*np.cos(a)-_x*np.sin(a)
+                    # _x += np.mean(X)
+                    # _y += np.mean(Y)
+                    
+                    ### ALEX
+                    cov = np.cov(X, Y)
+                    vals, vecs = np.linalg.eigh(cov)
+                    order = vals.argsort()[::-1]
+                    vals, vecs = vals[order], vecs[:, order]
+                    a = np.arctan2(*vecs[:, 0][::-1])
+                    sMa, sma = np.sqrt(vals)*nSigma
                     th = np.linspace(0,2*np.pi,100)
                     _x, _y = sMa*np.cos(th), sma*np.sin(th)
-                    _x, _y = _x*np.cos(a)+_y*np.sin(a), _y*np.cos(a)-_x*np.sin(a)
+                    _x, _y = _x*np.cos(a)-_y*np.sin(a), _y*np.cos(a)+_x*np.sin(a)
                     _x += np.mean(X)
                     _y += np.mean(Y)
+
+                    covd[k1][k1] = cov[0,0]
+                    covd[k2][k2] = cov[1,1]
+                    covd[k1][k2] = cov[0,1]
+                    covd[k2][k1] = cov[1,0]
+                    cord[k1][k1] = 1
+                    cord[k2][k2] = 1
+                    cord[k1][k2] = cov[0,1]/np.sqrt(cov[0,0]*cov[1,1])
+                    cord[k2][k1] = cov[1,0]/np.sqrt(cov[0,0]*cov[1,1])
+                    
+                    
                     res['ellipse'][k1+k2] = (_x, _y)
+                    if k1=='x' and k2=='y': ### Alex: saving ellipse parameters
+                        xc, yc, PA, major, minor = X.mean(), Y.mean(), a, sMa, sma
                 else:
                     med = np.median(X)
                     errp = np.median(X)-np.percentile(X, 16)
@@ -2698,25 +3458,87 @@ class Open:
                         plt.plot(X, Y, '.', color='k', alpha=max(0.15, 0.5-0.12*np.log10(N)))
                     else:
                         plt.hist2d(X, Y, cmap='Blues', bins=int(Nbins/1.5))
+                    res['Y'] = Y
+                    res['X'] = X
+
 
                     # -- bootstrapped error ellipse
                     plt.plot(_x, _y, linestyle='-', color='b', linewidth=2)
                     # if len(ax[(i1,i2)].get_yticks())>5:
                     #        ax[(i1,i2)].set_yticks(ax[(i1,i2)].get_yticks()[::2])
+                    
+                    
+                    # from matplotlib.patches import Ellipse
+                    # import matplotlib.transforms as transforms
+                    # from skimage.measure import EllipseModel
+                    # cov = np.cov(X, Y)
+                    # pearson = cov[0, 1]/np.sqrt(cov[0, 0] * cov[1, 1])
+                    # # Using a special case to obtain the eigenvalues of this
+                    # # two-dimensionl dataset.
+                    # ell_radius_x = np.sqrt(1 + pearson)
+                    # ell_radius_y = np.sqrt(1 - pearson)
+                    # ellipse = Ellipse((0, 0), width=ell_radius_x * 2, height=ell_radius_y * 2,
+                    #                   facecolor='g')
+                    # 
+                    # # Calculating the stdandard deviation of x from
+                    # # the squareroot of the variance and multiplying
+                    # # with the given number of standard deviations.
+                    # scale_x = np.sqrt(cov[0, 0]) * 1
+                    # mean_x = np.mean(x)
+                    # 
+                    # # calculating the stdandard deviation of y ...
+                    # scale_y = np.sqrt(cov[1, 1]) * 1
+                    # mean_y = np.mean(y)
+                    # 
+                    # transf = transforms.Affine2D() \
+                    #     .rotate_deg(45) \
+                    #     .scale(scale_x, scale_y) \
+                    #     .translate(mean_x, mean_y)
+                    # 
+                    # ellipse.set_transform(transf + ax[(i1,i2)].transData)
+                    # ax[(i1,i2)].add_patch(ellipse)
+                    # ell = EllipseModel()
+                    # xy_ = np.array([ (xx,yy) for xx,yy in zip(_x,_y) ])
+                    # ell.estimate(xy_)
+                    # 
+                    # print('########')
+                    # # print(ell_radius_x,ell_radius_x)
+                    # print('params',ell.params)
+                    
+                    
 
                     if k1!='chi2' and k2!='chi2':
-                        sA2 = refFit['covd'][k1][k1]
-                        sB2 = refFit['covd'][k2][k2]
-                        sAB = refFit['covd'][k1][k2]
-                        a = np.arctan2(2*sAB, (sB2-sA2))/2
-                        sMa = np.sqrt(1/2.*(sA2+sB2-np.sqrt((sA2-sB2)**2+4*sAB**2)))
-                        sma = np.sqrt(1/2.*(sA2+sB2+np.sqrt((sA2-sB2)**2+4*sAB**2)))
+                        ### Antoine
+                        # sA2 = refFit['covd'][k1][k1]
+                        # sB2 = refFit['covd'][k2][k2]
+                        # sAB = refFit['covd'][k1][k2]
+                        # a = np.arctan2(2*sAB, (sB2-sA2))/2
+                        # sMa = np.sqrt(1/2.*(sA2+sB2-np.sqrt((sA2-sB2)**2+4*sAB**2)))
+                        # sma = np.sqrt(1/2.*(sA2+sB2+np.sqrt((sA2-sB2)**2+4*sAB**2)))
+                        # th = np.linspace(0,2*np.pi,100)
+                        # _x, _y = sMa*np.cos(th), sma*np.sin(th)
+                        # _x, _y = _x*np.cos(a)+_y*np.sin(a), _y*np.cos(a)-_x*np.sin(a)
+                        # _x += refFit['best'][k1]
+                        # _y += refFit['best'][k2]
+
+                        ### ALEX
+                        cov[0,0] = refFit['covd'][k1][k1]
+                        cov[1,1] = refFit['covd'][k2][k2]
+                        cov[0,1] = refFit['covd'][k1][k2]
+                        cov[1,0] = refFit['covd'][k2][k1]
+                        vals, vecs = np.linalg.eigh(cov)
+                        order = vals.argsort()[::-1]
+                        vals, vecs = vals[order], vecs[:, order]
+                        a = np.arctan2(*vecs[:, 0][::-1])
+                        sMa, sma = np.sqrt(vals)*nSigma
                         th = np.linspace(0,2*np.pi,100)
                         _x, _y = sMa*np.cos(th), sma*np.sin(th)
-                        _x, _y = _x*np.cos(a)+_y*np.sin(a), _y*np.cos(a)-_x*np.sin(a)
+                        _x, _y = _x*np.cos(a)-_y*np.sin(a), _y*np.cos(a)+_x*np.sin(a)
                         _x += refFit['best'][k1]
                         _y += refFit['best'][k2]
                         plt.plot(_x, _y, linestyle='--', color='r', linewidth=1)
+                        
+                        
                     else:
                         if k1=='chi2':
                             _x = refFit['chi2']
@@ -2770,14 +3592,27 @@ class Open:
                     if (i1, i2) in ax.keys():
                         ax[(i1,i2)].xaxis.set_visible(False)
 
+        ### Error ellipse parameters ### Alex
+        print(' | Astrometric error ellipse:')
+        print(' | %8s = %8.4f mas'%('x', xc))
+        print(' | %8s = %8.4f mas'%('y', yc))
+        print(' | %8s = %8.4f deg'%('PA', PA*180./np.pi))
+        print(' | %8s = %8.4f mas'%('a', major))
+        print(' | %8s = %8.4f mas'%('b', minor))
+
         _dpfit_dispCor({'fitOnly':refFit['fitOnly'], 'cord':cord})
         self.bootRes = res
+        # self.bootRes['X'] = X
+        # self.bootRes['Y'] = Y
         result['result'] = {'best':{k:res['boot'][k][0] for k in res['boot'].keys()},
                             'uncer':{k:res['boot'][k][1:] for k in res['boot'].keys()},
                             'ellipse':res['ellipse'],
                             'chi2':(med, errp, errm),
                             'covd':covd, 'cord':cord, 'fitOnly':refFit['fitOnly']}
         self.history.append(result)
+
+        #print('%.6f  %.4f  %.4f  %.4f  %.4f  %.4f'%(np.mean(self.allMJD+2400000.5), xc,yc,PA*180./np.pi, major,minor))
+
         return
         # -_-_-
 
@@ -2803,7 +3638,7 @@ class Open:
             pass
         for _k in self.dwavel.keys():
             param['dwavel;'+_k] = self.dwavel[_k]
-        print(' (plotting _chi2Data instead of _rawData)')
+        # print(' (plotting _chi2Data instead of _rawData)')
         _meas, _errs, _uv, _types, _wl = _generateFitData(#self._rawData,
                                                           self._chi2Data,
                                                           self.observables,
@@ -2812,6 +3647,10 @@ class Open:
                                     and c[0].split(';')[1] in self.instruments,
                                 self._chi2Data)), param)
         #print(_meas.shape)
+        ### Alex
+        blue = u'#4169e1'
+        red = u'#d62728'
+        
         plt.close(fig)
         plt.figure(fig, figsize=(7,7))
         plt.clf()
@@ -2844,28 +3683,37 @@ class Open:
                 res = np.float_(res)
                 _measw = np.angle(_meas[w]).real
                 _modw = np.angle(_mod[w]).real
-                plt.plot(X, 180/np.pi*(np.mod(_modw+np.pi/2, np.pi)-np.pi/2)+oCP*offset,
-                        '.k', alpha=0.4)
-                plt.scatter(X, 180/np.pi*(np.mod(_measw+np.pi/2,np.pi)-np.pi/2)+oCP*offset,
-                            c=_wl[w], marker=marker, cmap='hot_r',
-                            alpha=0.5, linestyle=linestyle)
+                # plt.scatter(X, 180/np.pi*(np.mod(_measw+np.pi/2,np.pi)-np.pi/2)+oCP*offset,
+                #             c=_wl[w], marker=marker, cmap='hot_r',
+                #             alpha=0.5, linestyle=linestyle)
                 plt.errorbar(X, 180/np.pi*(np.mod(_measw+np.pi/2, np.pi)-np.pi/2) +oCP*offset,
-                            fmt=',', yerr=180/np.pi*_errs[w], marker=None, color='k', alpha=0.2)
+                            fmt='o', yerr=180/np.pi*_errs[w],# marker=None,
+                            color=blue, alpha=1., zorder=1)
+                plt.plot(X, 180/np.pi*(np.mod(_modw+np.pi/2, np.pi)-np.pi/2)+oCP*offset,
+                        '.', color=red, alpha=1., zorder=2)
                 plt.ylabel(t.split(';')[0]+r': deg, mod 180')
             else:
+                if t.split(';')[0]=='cp': ### Alex
+                    rad2deg = 180/np.pi
+                    _meas[w] = rad2deg*_meas[w]
+                    _errs[w] = rad2deg*_errs[w]
+                    _mod[w] = rad2deg*_mod[w]
                 res = (_meas[w]-_mod[w])/_errs[w]
-                plt.errorbar(X, _meas[w]+oV2*offset, fmt=',', yerr=_errs[w], marker=None,
-                             color='k', alpha=0.2)
-                plt.scatter(X, _meas[w]+oV2*offset, c=_wl[w], marker=marker, cmap='hot_r',
-                        alpha=0.5, linestyle=linestyle)
-                plt.plot(X, _mod[w]+oV2*offset, '.k', alpha=0.4)
-                plt.ylabel(t.split(';')[0])
-                if t.split(';')[0]=='v2':
+                plt.errorbar(X, _meas[w]+oV2*offset, fmt='o', yerr=_errs[w],# marker=None,
+                             color=blue, alpha=1., zorder=1)
+                # plt.scatter(X, _meas[w]+oV2*offset, c=_wl[w], marker=marker, cmap='hot_r',
+                #         alpha=0.5, linestyle=linestyle)
+                if t.split(';')[0]=='cp': ### Alex
+                    plt.plot(X, _mod[w], 'o', color=red, alpha=1., zorder=2)
+                    plt.ylabel('cp (deg)')
+                else:
+                    plt.plot(X, _mod[w]+oV2*offset, 'o', color=red, alpha=1., zorder=2)
+                    plt.ylabel(t.split(';')[0])
                     plt.ylim(-0.1, 1.1+np.max(offset)*oV2)
 
             # -- residuals
             plt.subplot(2,N,i+1+N, sharex=ax1)
-            plt.plot(X, res, '.k', alpha=0.5)
+            plt.plot(X, res, 'o', color=blue, alpha=1.)
             if spectral:
                 plt.xlabel('wavelength')
             else:
@@ -2873,6 +3721,163 @@ class Open:
 
             plt.ylabel('residuals ($\sigma$)')
             plt.ylim(-np.max(np.abs(plt.ylim())), np.max(np.abs(plt.ylim())))
+        return
+
+    def plotModel2(self, param=None, fig=3, spectral=False, inst='', textV2=False): ### Alex, used for publications, ploting only V2s and CPs
+        """
+        param: what companion model to plot. If None, will attempt to use self.bestFit
+        """
+        if param is None:
+            try:
+                param = self.bestFit['best']
+                #print(param)
+            except:
+                print(' | ERROR: please set param= do the initial conditions (or run fitMap)')
+                print(" | param={'x':, 'y':, 'f':, 'diam*':}")
+                return
+        try:
+            for k in ['x', 'y', 'f', 'diam*']:
+                if not k in param.keys():
+                    print(' | ERROR: please set param= do the initial conditions (or run fitMap)')
+                    print(" | param={'x':, 'y':, 'f':, 'diam*':}")
+                    return
+        except:
+            pass
+        for _k in self.dwavel.keys():
+            param['dwavel;'+_k] = self.dwavel[_k]
+        _meas, _errs, _uv, _types, _wl = _generateFitData(#self._rawData,
+                                                          self._chi2Data,
+                                                          self.observables,
+                                                          self.instruments)
+        _mod = _modelObservables(list(filter(lambda c: c[0].split(';')[0] in self.observables
+                                    and c[0].split(';')[1] in self.instruments,
+                                self._chi2Data)), param)
+        
+        # blue = u'#4169e1'
+        # red = u'#d62728'
+
+        blue = 'steelblue'
+        red = 'firebrick'
+
+        #print(_meas.shape)
+        plt.close(fig)
+        figure = plt.figure(fig, figsize=(12, 6))
+        plt.clf()
+        N = len(set(_types))
+        for i,t in enumerate(set(_types)): # for each observables
+        
+            if t.split(';')[0]!='t3':
+                
+                if inst not in t.split(';')[1]:
+                    pass
+                else:
+                
+                    if t.split(';')[0]=='v2':
+                        l = 0
+                    else:
+                        l = 1
+
+                    w = np.where((_types==t)*(1-np.isnan(_meas)))
+                    ax1 = plt.subplot2grid((4,2),(0,l), rowspan=3)
+                    plt.setp(ax1.get_xticklabels(), visible=False)
+                    if t.split(';')[0]=='v2' and textV2:
+                        plt.text(0.10, 0.08, textV2, horizontalalignment='center', verticalalignment='center', bbox= dict(facecolor='white', alpha=1, boxstyle='round'), transform = ax1.transAxes, fontsize=12)  
+                    # ax1 = plt.subplot(2,N,i+1)
+                    # plt.title(t.split(';')[1])
+                    #print('DEBUG:', set(np.round(_uv[w]*_wl[w],3)))
+                    
+                    if spectral:
+                        X = _wl[w]
+                        marker = '.'
+                        linestyle = '-'
+                        B = np.int_(1e3*_uv[w]*_wl[w])
+                        allB = sorted(list(set(B)))[::-1]
+                        offset = np.array([allB.index(b) for b in B])
+                        oV2 = 0.4
+                        oCP = 20
+                    else:
+                        X = _uv[w]
+                        marker = '.'
+                        linestyle = '-'
+                        offset = np.zeros(len(w))
+                        oV2 = 0.0
+                        oCP = 0.0
+
+                    if any(np.iscomplex(_meas[w])):
+                        res = (np.angle(_meas[w]/_mod[w])+np.pi)%(2*np.pi) - np.pi
+                        res /= _errs[w]
+                        res = np.float_(res)
+                        _measw = np.angle(_meas[w]).real
+                        _modw = np.angle(_mod[w]).real
+                        ax1.plot(X, 180/np.pi*(np.mod(_modw+np.pi/2, np.pi)-np.pi/2)+oCP*offset,
+                                'o', color=red, zorder=2)
+                        ax1.scatter(X, 180/np.pi*(np.mod(_measw+np.pi/2,np.pi)-np.pi/2)+oCP*offset,
+                                    c=_wl[w], marker=marker, cmap='hot_r',
+                                    alpha=0.5, linestyle=linestyle)
+                        ax1.errorbar(X, 180/np.pi*(np.mod(_measw+np.pi/2, np.pi)-np.pi/2) +oCP*offset,
+                                    fmt='.', yerr=180/np.pi*_errs[w], color=blue, zorder=1)
+                        ax1.set_ylabel(str.upper(t.split(';')[0])+r': deg, mod 180')
+                        
+                                            # ax1.plot(X, 180/np.pi*(np.mod(_modw+np.pi/2, np.pi)-np.pi/2)+oCP*offset,
+                                            #         'o', color=red, zorder=2)
+                                            # # ax1.scatter(X, 180/np.pi*(np.mod(_measw+np.pi/2,np.pi)-np.pi/2)+oCP*offset,
+                                            #             # c=_wl[w], marker=marker, cmap='hot_r',
+                                            #             # alpha=0.5, linestyle=linestyle)
+                                            # ax1.errorbar(X, 180/np.pi*(np.mod(_measw+np.pi/2, np.pi)-np.pi/2) +oCP*offset,
+                                            #             fmt='.', yerr=180/np.pi*_errs[w], color=blue, zorder=1)
+                                            # # ax1.set_ylabel(t.split(';')[0]+r': deg, mod 180')
+                                            # ax1.set_ylabel('$\mathrm{CP\,(^\circ)}$')
+                    else:
+                        res = (_meas[w]-_mod[w])/_errs[w]
+                        if t.split(';')[0]=='cp':
+                            rad2deg = 180/np.pi
+                            ax1.set_ylabel(str.upper(t.split(';')[0])+' (deg)')
+                        else:
+                            rad2deg = 1
+                            ax1.set_ylabel(str.upper(t.split(';')[0]))
+                            ax1.set_ylim(-0.1, 1.1+np.max(offset)*oV2)
+                        ax1.errorbar(X, rad2deg*_meas[w]+oV2*offset, fmt='.', yerr=_errs[w]*rad2deg,
+                                     color=blue, zorder=1)
+                        ax1.plot(X, rad2deg*_mod[w]+oV2*offset, 'o', color=red, zorder=2)
+                            
+                                                # res = (_meas[w]-_mod[w])/_errs[w]
+                                                # ax1.errorbar(X, _meas[w]+oV2*offset, fmt='.', yerr=_errs[w],
+                                                #              color=blue, zorder=1)
+                                                # # ax1.scatter(X, _meas[w]+oV2*offset, c=_wl[w], marker=marker, cmap='hot_r',
+                                                #         # alpha=0.5, linestyle=linestyle)
+                                                # ax1.plot(X, _mod[w]+oV2*offset, 'o', color=red, zorder=2)
+                                                # if t.split(';')[0]=='v2':
+                                                #     ax1.set_ylabel('$\mathrm{V^2}$')
+                                                #     ax1.set_ylim(-0.1, 1.1+np.max(offset)*oV2)
+                                                # else:
+                                                #     ax1.set_ylabel('$\mathrm{T3_{amp}}$')
+
+                    # -- residuals
+                    ax2 = plt.subplot2grid((4,2),(3,l), sharex=ax1)
+                    ax2.plot(X, res, '.k', color=blue, alpha=1)
+                    if spectral:
+                        ax2.set_xlabel('wavelength')
+                    else:
+                        if t.split(';')[0]=='cp':
+                            ax2.set_xlabel('Bmax / $\lambda$')
+                        else:
+                            ax2.set_xlabel('B / $\lambda$')
+
+                    # ax2.set_ylabel('residuals ($\sigma$)')
+                    # ax2.set_ylim(-np.max(np.abs(plt.ylim())), np.max(np.abs(plt.ylim())))
+            
+                    ax2.set_ylabel(r'$\mathrm{O-C\,(\sigma)}$')
+                    ax2.set_ylim(-np.max(np.abs(ax2.set_ylim())), np.max(np.abs(ax2.set_ylim())))
+                    ax2.axhline(y=0,linestyle=':',color='k')
+                    # ad = ax2.yaxis.label.get_position()
+                    # print ad[0]
+                    # if t.split(';')[0]=='v2':
+                    ax1.get_yaxis().set_label_coords(-0.08, 0.5)
+                    ax2.get_yaxis().set_label_coords(-0.08, 0.5)
+                    ax2.xaxis.set_major_formatter(mtick.FormatStrFormatter('%.0f'))
+
+        
+        
         return
 
     def _cb_nsigmaFunc(self, r):
@@ -2897,7 +3902,9 @@ class Open:
 
     def detectionLimit(self, step=None, diam=None, fig=4, addCompanion=None,
                         removeCompanion=None, drawMaps=True, rmin=None, rmax=None,
-                        methods = ['Absil', 'injection'], fratio=1.):
+                        methods = ['Absil', 'Gallenne'], fratio=1., n_Sigma=3, fullMap=0,
+                        tickformat=[1., '%.1f'], region=0, corrSpec=0.):   ### Alex
+        
         """
         step: number of steps N in the map (map will be NxN)
         drawMaps: display the detection maps in addition to the radial profile (default)
@@ -2909,13 +3916,13 @@ class Open:
             methods = [methods]
         for method in methods:
             # -- check known methods:
-            knownMethods = ['Absil', 'injection']
+            knownMethods = ['Absil', 'Gallenne']   ### Alex
             assert method in knownMethods, \
                 'unknowm detection limit method: '+method+'. known methods are '+str(knownMethods)
 
         if step is None:
-            step = 1/2. * self.minSpatialScale
-            print(' | step= not given, using 1/2 X smallest spatial scale = %4.2f mas'%step)
+            step = self.minSpatialScale
+            print(' | step= not given, using smallest spatial scale = %4.2f mas'%step)
 
         if rmin is None:
             self.rmin = self.minSpatialScale
@@ -2924,8 +3931,11 @@ class Open:
             self.rmin = rmin
 
         if rmax is None:
-            self.rmax = 1.2*self.smearFov
-            print(" | rmax= not given, set to 1.2*Field of View: rmax=%5.2f mas"%(self.rmax))
+            if any('GRAVITY' in inst for inst in self.instruments): ### Alex
+                self.rmax = 1.2*self.smearFovFT
+            else:
+                self.rmax = 1.2*self.smearFov
+            print(" | rmax= not given, set to Field of View: rmax=%5.2f mas"%(self.rmax))
         else:
             self.rmax = rmax
         self._estimateNsmear()
@@ -2938,7 +3948,50 @@ class Open:
         print(' | instruments:', self.instruments, 'from', self.ALLinstruments)
 
         # -- start with all data
-        self._chi2Data = self._copyRawData()
+        # self._chi2Data = self._copyRawData()
+
+        ### Selecting wavelength range ### Alex
+        np.seterr(invalid='ignore')
+        if self.wlRange:
+            self._chi2Data = []
+            for k, data_1 in enumerate(self._rawData): 
+                for kk, data_2 in enumerate(self._rawData[k]): 
+                    if self._rawData[k][0][:2] in ['v2','|v']: 
+                        if kk==0: 
+                            self._chi2Data.append([self._rawData[k][0]]) 
+                        else: 
+                            tmp_ = pd.DataFrame(self._rawData[k][kk]).fillna(np.inf).to_numpy()
+                            tmp = np.where((self._rawData[k][3]<self.wlRange[1])*(self._rawData[k][3]>self.wlRange[0]), tmp_, np.nan)
+                            tmp = pd.DataFrame(tmp)
+                            tmp = tmp.dropna(axis=1)
+                            tmp = tmp.replace([np.inf,-np.inf], np.nan)
+                            # print(tmp)
+                            self._chi2Data[k].append(tmp.to_numpy())
+                    if self._rawData[k][0][:2] in ['t3','cp', 'ic']: 
+                        if kk==0: 
+                            self._chi2Data.append([self._rawData[k][0]])  
+                        else: 
+                            tmp_ = pd.DataFrame(self._rawData[k][kk]).fillna(np.inf).to_numpy()
+                            tmp = np.where((self._rawData[k][5]<self.wlRange[1])*(self._rawData[k][5]>self.wlRange[0]), tmp_, np.nan)
+                            tmp = pd.DataFrame(tmp)
+                            tmp = tmp.dropna(axis=1)
+                            tmp = tmp.replace([np.inf,-np.inf], np.nan)
+                            # print(tmp)
+                            self._chi2Data[k].append(tmp.to_numpy())
+                    # if self._rawData[k][0][:2]=='|v|': 
+                    #     if kk==0: 
+                    #         self._chi2Data.append([self._rawData[k][0]]) 
+                    #     else: 
+                    #         tmp_ = pd.DataFrame(self._rawData[k][kk]).fillna(np.inf).to_numpy()
+                    #         tmp = np.where((self._rawData[k][3]<self.wlRange[1])*(self._rawData[k][3]>self.wlRange[0]), tmp_, np.nan)
+                    #         tmp = pd.DataFrame(tmp)
+                    #         tmp = tmp.dropna(axis=1)
+                    #         tmp = tmp.replace([np.inf,-np.inf], np.nan)
+                    #         # print(tmp)
+                    #         self._chi2Data[k].append(tmp.to_numpy())
+        else:
+            self._chi2Data = self._copyRawData()
+
         if not addCompanion is None:
             tmp = {k:addCompanion[k] for k in addCompanion.keys()}
             tmp['f'] = np.abs(tmp['f'])
@@ -2948,7 +4001,7 @@ class Open:
             tmp['f'] = -np.abs(tmp['f'])
             self._chi2Data = _injectCompanionData(self._chi2Data, self._delta, tmp)
 
-        self.fitUD(diam)
+        self.fitUD(diam, corrSpec=corrSpec)
 
         print(' | Detection Limit Map %dx%d'%(N,N),end=' ')
 
@@ -2981,15 +4034,25 @@ class Open:
         #t0 = time.time()
 
         # -- prepare grid:
-        allX = np.linspace(-self.rmax, self.rmax, N)
-        allY = np.linspace(-self.rmax, self.rmax, N)
+        ### Alex
+        if region:
+            gridWidth = region[2]
+            Xc = region[0]
+            Yc = region[1]
+            allX = np.linspace(Xc - gridWidth/2, Xc + gridWidth, N)
+            allY = np.linspace(Yc - gridWidth/2, Yc + gridWidth, N)
+        else:         
+            allX = np.linspace(-self.rmax, self.rmax, N)
+            allY = np.linspace(-self.rmax, self.rmax, N)
+
         self.allf3s = {} # flux at 3 sigma (%)
         for method in methods:
             print(" | Method:", method)
             print('')
             self.f3s = np.zeros((N,N))
-            self.f3s[allX[None,:]**2+allY[:,None]**2 > self.rmax**2] = -1
-            self.f3s[allX[None,:]**2+allY[:,None]**2 < self.rmin**2] = -1
+            if not fullMap:         ### Alex
+                self.f3s[allX[None,:]**2+allY[:,None]**2 > self.rmax**2] = -1
+                self.f3s[allX[None,:]**2+allY[:,None]**2 < self.rmin**2] = -1
             self._prog = 0.0
             self._progTime = [time.time(), time.time()]
             # -- parallel treatment:
@@ -3005,17 +4068,19 @@ class Open:
                             # -- single thread:
                             self._cb_nsigmaFunc(_detectLimit(params, self._chi2Data,
                                         self.observables, self.instruments,
-                                           self._delta, method))
+                                        self._delta, method, n_Sigma, corrSpec=corrSpec))   ### Alex
                         else:
                             # -- parallel:
                             p.apply_async(_detectLimit, (params, self._chi2Data,
                                         self.observables, self.instruments,
-                                       self._delta, method), callback=self._cb_nsigmaFunc)
+                                        self._delta, method, n_Sigma, corrSpec), callback=self._cb_nsigmaFunc)   ### Alex
             if not p is None:
                 p.close()
                 p.join()
             # -- take care of unfitted zone, for esthetics
             self.f3s[self.f3s<=0] = np.median(self.f3s[self.f3s>0])
+            # Take care of the central not fitted part (<rmin) Alex
+            self.f3s[allX[None,:]**2+allY[:,None]**2 < self.rmin**2] = 0
             self.allf3s[method] = self.f3s.copy()
 
         #print('it actually took %4.1f seconds'%(time.time()-t0))
@@ -3031,7 +4096,7 @@ class Open:
                 plt.figure(fig, figsize=(8,7))
                 plt.subplots_adjust(top=0.85, bottom=0.08,
                                     left=0.08, right=0.97)
-                title = "CANDID: flux ratio for 3$\sigma$ detection, "
+                title = "CANDID: flux ratio for %i$\sigma$ detection, " %n_Sigma ### Alex
                 if self.ediam>0:
                     title += r'fitted $\theta_\mathrm{UD}=%4.3f$ mas.'%(self.diam)
                 else:
@@ -3053,19 +4118,25 @@ class Open:
                 plt.title('Method: '+m)
                 #plt.pcolormesh(X, Y, self.allf3s[m], cmap=CONFIG['color map'],
                 #    vmin=vmin, vmax=vmax)
-                plt.pcolormesh(X, Y, -2.5*np.log10(self.allf3s[m]/100.), cmap=CONFIG['color map'],
-                    vmin=vmin, vmax=vmax)
-                plt.colorbar()
-                plt.xlabel(r'E $\leftarrow\, \Delta \alpha$ (mas)')
-                plt.ylabel(r'$\Delta \delta\, \rightarrow$ N (mas)')
-                plt.xlim(self.rmax, -self.rmax)
-                plt.ylim(-self.rmax, self.rmax)
+                # plt.pcolormesh(X, Y, -2.5*np.log10(self.allf3s[m]/100.), cmap=CONFIG['color map'],
+                #     vmin=vmin, vmax=vmax, shading='auto')
+                ### Alex
+                im = plt.imshow(-2.5*np.log10(self.allf3s[m]/100.), cmap=CONFIG['color map'],
+                    vmin=vmin, vmax=vmax, extent=[self.rmax,-self.rmax,-self.rmax,self.rmax])
+                plt.colorbar(im, ax=ax1)
+                # plt.xlabel(r'E $\leftarrow\, \Delta \alpha$ (mas)')
+                # plt.ylabel(r'$\Delta \delta\, \rightarrow$ N (mas)')
+                plt.xlabel(r'$\Delta \alpha$ (mas)') ### Alex
+                plt.ylabel(r'$\Delta \delta$ (mas)') ### Alex     
+                plt.xlim(np.max(allX), np.min(allX))
+                plt.ylim(np.min(allY), np.max(allY))
                 ax1.set_aspect('equal', )#'datalim')
             plt.subplot(212)
 
         else:
             plt.close(fig)
             plt.figure(fig, figsize=(7,5))
+            ax3 = plt.subplot(111) ### Alex
 
         # -- radial profile:
         r = np.sqrt(X**2+Y**2).flatten()
@@ -3079,27 +4150,305 @@ class Open:
 
         self.detectionLimitResult = {'r': r}
         for m in methods:
-            self.detectionLimitResult[m+'_99_M'] = -2.5*np.log10(sliding_percentile(r, r_f3s[m],
-                                            self.rmax/float(N), 99)/100.)
+            self.detectionLimitResult[m+'_90_M'] = -2.5*np.log10(sliding_percentile(r, r_f3s[m],
+                                            self.rmax/float(N), 90)/100.)
 
         if not fig is None:
-            for m in methods:
-                plt.plot(r, self.detectionLimitResult[m+'_99_M'],
-                        linewidth=3, alpha=0.5, label=m+' (99%)')
+            for m in methods:            
+                plt.plot(r, self.detectionLimitResult[m+'_90_M'],
+                        linewidth=3, alpha=0.5, label=m+' (90%)')   ### Alex
 
-            plt.ylabel('$\Delta \mathrm{Mag}_{3\sigma}$')
+            plt.ylabel(r'$\Delta \mathrm{Mag}_{%i\sigma}$'%n_Sigma) ### Alex
             plt.ylim(plt.ylim()[1], plt.ylim()[0]) # -- rreverse plot
-            plt.legend(loc='upper center')
+            # plt.legend(loc='upper center')
 
+            # plt.grid()
+            
+        ### Alex
+        if not drawMaps:
+            ax4 = ax3.twinx()
+            mn, mx = ax3.get_ylim()
+            ax4.set_ylim(10**(-mn/2.5), 10**(-mx/2.5))
+            ax4.set_yscale('log')
+            ax4.set_ylabel(r'contrast')
+            ax3.set_xlabel('radial distance (mas)')
+            
+            # ax4.grid(which='both', alpha=.5, linestyle=':') ### Alex
+            # ax4.yaxis.set_major_locator(MultipleLocator(tickformat[0])) ### Alex
+            # ax4.yaxis.set_minor_locator(MultipleLocator(0.5)) ### Alex  
+            # ax4.yaxis.set_major_formatter(FormatStrFormatter(tickformat[1])) ### Alex  
+            # ax4.get_shared_y_axes().join(ax4, ax3)
+
+        else:
             plt.xlabel('radial distance (mas)')
-            plt.grid()
-
+  
+              
         # -- store radial profile of detection limit:
         self.f3s = {'r(mas)':r}
         for m in methods:
             self.f3s[m] = sliding_percentile(r, r_f3s[m],
                                                 self.rmax/float(N), 90)
+
+        self.nSigma = n_Sigma
+        
         return
+
+    def saveAsFits(self, outfile, n_sigma=None): ### Alex
+
+        if n_sigma == None:
+            n_sigma = self.nSigma         
+
+        hdu = fits.PrimaryHDU()
+        hdu.data = self.allf3s['Gallenne']/100.
+
+        try:
+            hdu.header['INSTRUME'] = self._fitsHandler[0].header['INSTRUME']
+        except:
+            pass
+        try:
+            hdu.header['OBJECT'] = self._fitsHandler[0].header['OBJECT']
+        except:
+            pass
+        try:
+            hdu.header['RA'] = self._fitsHandler[0].header['RA']
+        except:
+            pass
+        try:
+            hdu.header['DEC'] = self._fitsHandler[0].header['DEC']
+        except:
+            pass
+        try:
+            hdu.header['EQUINOX'] = self._fitsHandler[0].header['EQUINOX']
+        except:
+            hdu.header['EQUINOX'] = 2000.0
+        try:
+            hdu.header['RADESYS'] = self._fitsHandler[0].header['RADESYS']
+        except:
+            hdu.header['RADESYS'] = 'fk5'
+        try:
+            hdu.header['MJD-OBS'] = np.mean(self.allMJD)
+        except:
+            pass
+
+        hdu.header['CTYPE1'] = 'RA---TAN'
+        hdu.header['CTYPE2'] = 'RA---TAN'
+        hdu.header['MJD'] = np.mean(self.allMJD)
+        hdu.header['CRVAL1'] = 0.
+        hdu.header['CRVAL2'] = 0.
+        hdu.header['CRPIX1'] = np.shape(self.allf3s['Gallenne'])[0]/2.
+        hdu.header['CRPIX2'] = np.shape(self.allf3s['Gallenne'])[1]/2.
+        hdu.header['CDELT1'] = self.rmax/(np.shape(self.allf3s['Gallenne'])[0]/2.)
+        hdu.header['CDELT2'] = self.rmax/(np.shape(self.allf3s['Gallenne'])[1]/2.)
+
+        try:
+            hdu.header['HIERARCH ESO INS OPTI3 ID'] = self._fitsHandler[0].header['HIERARCH ESO INS OPTI3 ID']
+        except:
+            pass
+
+        # hdu.header['CD001001'] = 2
+        # hdu.header['CD001002'] = 0.
+        # hdu.header['CD002001'] = 0.
+        # hdu.header['CD002002'] = 0
+
+        # hdu.header['CROTA1'] = -90.
+        # hdu.header['CROTA2'] = 30
+        hdu.header['comment'] = '= Created by CANDID, Gallenne et al. (2015, A&A, 579, A68)'
+        hdu.header['comment'] = '= '+str(n_sigma)+' sigmas detection limits (flux ratio)'
+        hdu.header['comment'] = '= Injection method used (Gallene et al. 2015, A&A, 579, A68)'
+
+
+        hdu.writeto(outfile, overwrite=True)
+
+    def plotMaps(self, fig=37, param=None, plotUV=0, data=None):   ### Alex
+        '''
+        Parameters taken from the previous fit to plot the chi2 map.
+        '''
+        if data is not None:
+            self = data 
+        
+        # if param is not None:
+        #     _X = param['X']
+        #     _Y = param['Y']
+        #     _Z = param['chi2']
+        #     n_sigma = param['nsigma']
+        #     N = param['N']
+        #     allMin2 = param['allMin2']
+        #     # allFits = param['allFits']
+        # else:
+        
+        _X = self.interpolatedMap['X']
+        _Y = self.interpolatedMap['Y']
+        _Z = self.interpolatedMap['chi2']
+        dx = self.interpolatedMap['dx']
+        dy = self.interpolatedMap['dy']
+        n_sigma = self.interpolatedMap['nsigma']
+        N = self.interpolatedMap['N']
+        allMin2 = self.interpolatedMap['allMin2']
+            
+        plt.close(fig)
+        if plotUV:
+            N=3
+            plt.figure(fig, figsize=(12.5,3.5))
+        else:
+            N=2
+            plt.figure(fig, figsize=(10.,4))
+            
+        # if CONFIG['suptitle']:
+        #     plt.subplots_adjust(left=0.1, right=0.99, bottom=0.1, top=0.78,
+        #                         wspace=0.2, hspace=0.2)
+        # else:
+        #     plt.figure(fig, figsize=(12/1.2,5./1.2))
+        #     plt.subplots_adjust(left=0.1, right=0.99, bottom=0.1, top=0.9,
+        #                         wspace=0.2, hspace=0.2)
+
+        title = "CANDID: companion search"
+        title += ' using '+', '.join(self.observables)
+        title += '\nfrom '+', '.join(self.instruments)
+        title += '\n'+self.titleFilename
+        # if not removeCompanion is None:
+        #     title += '\ncompanion removed at X=%3.2fmas, Y=%3.2fmas, F=%3.2f%%'%(
+        #             removeCompanion['x'], removeCompanion['y'], removeCompanion['f'])
+        if CONFIG['suptitle']:
+            plt.suptitle(title, fontsize=10, fontweight='bold')
+
+        if plotUV:
+            N=3
+        else:
+            N=2
+
+        ax1 = plt.subplot(1,N,1)
+        if CONFIG['chi2 scale'] =='log':
+            if CONFIG['suptitle']:   ### Alex
+                plt.title('log10[$\chi^2$ best fit / $\chi^2_{UD}$]')
+            plt.pcolormesh(_X-dx/2,
+                           _Y-dy/2,
+                           _Z, cmap=CONFIG['color map'])
+        else:
+            if CONFIG['suptitle']:   ### Alex
+                plt.title(r'$\chi^2$ best fit / $\chi^2_{UD}$')
+            plt.pcolormesh(_X-dx/2,
+                           _Y-dy/2,
+                           _Z, cmap=CONFIG['color map'])
+
+        plt.plot(0,0, '*y', ms=10) ### Alex
+
+        plt.colorbar(format='%0.2f', fraction=0.046, pad=0.04)
+        for i, f in enumerate(self.allFits):
+            plt.plot([f['best']['x'], f['init']['x']],
+                     [f['best']['y'], f['init']['y']], '-y',
+                     alpha=0.3, linewidth=2)
+        plt.xlabel(r'$\Delta \alpha$ (mas)')                    ### Alex
+        plt.ylabel(r'$\Delta \delta$ (mas)')                    ### Alex
+
+        plt.xlim(self.rmax-0.5*self.rmax/float(N), -self.rmax+0.5*self.rmax/float(N))
+        plt.ylim(-self.rmax+0.5*self.rmax/float(N), self.rmax-0.5*self.rmax/float(N))
+        ax1.set_aspect('equal',)# 'datalim')
+
+        ax2 = plt.subplot(1,N,2, sharex=ax1, sharey=ax1)
+        if CONFIG['suptitle']:   ### Alex
+            plt.title('n$\sigma$ of detection')
+        
+        plt.pcolormesh(_X-dx/2,
+                       _Y-dy/2.,
+                       n_sigma, cmap=CONFIG['color map'], vmin=0)
+        plt.colorbar(format='%0.2f', fraction=0.046, pad=0.04)
+        # plt.plot(0,0, '*y', ms=10) ### Alex
+        ax2.set_aspect('equal') ### Alex
+        plt.xlabel(r'$\Delta \alpha$ (mas)')                    ### Alex
+        plt.ylabel(r'$\Delta \delta$ (mas)')                    ### Alex
+                
+        for allMin in allMin2:
+            x0 = allMin['best']['x']
+            ex0 = allMin['uncer']['x']
+            y0 = allMin['best']['y']
+            ey0 = allMin['uncer']['y']
+            f0 = np.abs(allMin['best']['f'])
+            ef0 = allMin['uncer']['f']
+            s0 = allMin['nsigma']
+
+            if fig is not None:
+                try:   ### Alex
+                    fs = max(int(12*s0/bestNsigma), 6)
+                except:
+                    fs = 12
+                # -- draw cross hair
+                for ax in [ax1, ax2]:
+                    ax.plot([x0, x0], [y0-0.05*self.rmax, y0-0.1*self.rmax], '-r',
+                            alpha=fs/12, linewidth=fs/4)
+                    ax.plot([x0, x0], [y0+0.05*self.rmax, y0+0.1*self.rmax], '-r',
+                            alpha=fs/12, linewidth=fs/4)
+                    ax.plot([x0-0.05*self.rmax, x0-0.1*self.rmax], [y0, y0], '-r',
+                            alpha=fs/12, linewidth=fs/4)
+                    ax.plot([x0+0.05*self.rmax, x0+0.1*self.rmax], [y0, y0], '-r',
+                            alpha=fs/12, linewidth=fs/4)
+                # ax1.text(x0, y0, r'%.2e'%(allMin[i]['chi2']/self.chi2_UD), color='r',
+                #         va='bottom', ha='left', fontsize=fs)
+                # ax2.text(x0, y0, r'%3.1f$\sigma$'%s0, color='r',
+                #         va='bottom', ha='left', fontsize=fs)
+                if s0>8.:
+                    ax2.text(0.9*x0, 0.9*y0, r'n$\sigma$>%3.1f'%s0, color='r',
+                             va='bottom', ha='left', fontsize=fs)
+                else:
+                    ax2.text(0.9*x0, 0.9*y0, r'n$\sigma$=%3.1f'%s0, color='r',
+                             va='bottom', ha='left', fontsize=fs)            
+                
+        ### UV plot ###
+        u, v, wl = np.array([]), np.array([]), np.array([])        
+        if plotUV:
+            for obs in self._rawData:
+                if obs[0].split(';')[0] == 'v2':
+                    u = np.append(u, obs[1])
+                    v = np.append(v, obs[2])
+                    wl = np.append(wl, obs[3])
+                    wl0 = obs[3][0]
+                    sp_chan = len(obs[3][0])
+        
+            if sp_chan<50:
+                pass
+            elif sp_chan<500:
+                wl = np.linspace(np.min(wl0), np.max(wl0), 25)
+            elif sp_chan<5000:
+                sp_chan = np.linspace(np.min(wl0), np.max(wl0), 50)
+        
+            if sp_chan>1:
+                colors = cm.bwr(np.linspace(0, 1, sp_chan))
+                # colors = cm.jet_r(np.linspace(0, 1, len(sp_chan)))
+            else:
+                colors = [self.colb]
+        
+            ax3 = plt.subplot(1,N,3)
+            for u_,v_,wl_ in zip(u,v,wl):   
+                print(u_)
+                print(wl_)         
+                ax3.plot(u_/wl_, v_/wl_, 'o', color=colors, mew=0, ms=5)
+                # ax3.plot(-u/wl, -v/wl, 'o', color=colors, mew=0, ms=5)
+        
+            plt.xlabel('U (M$\lambda$)')
+            plt.ylabel('V (M$\lambda$)')
+            plt.grid(lw=.2)
+            
+    def plotDetectionLimits(self, fig=47, df = None): ### Alex
+
+        if df is None:
+            f3s = self.f3s
+        else:
+            f3s = df
+
+        plt.close(fig)
+        plt.figure(fig, figsize=(10,5))
+        ax = plt.subplot(111)
+        ax.invert_yaxis()
+
+        ax.plot(f3s['r(mas)'], -2.5*np.log10(f3s['Gallenne']/100), lw=3, alpha=0.5)
+        ax.set_ylabel(r'$\Delta \mathrm{Mag}_{%i\sigma}$'%self.nSigma)
+        # plt.ylim(6.9,2.1)
+        ax1 = ax.twinx()
+        mn, mx = ax.get_ylim()
+        ax1.set_ylim(10**(-mn/2.5), 10**(-mx/2.5))
+        ax1.set_yscale('log')
+        ax1.set_ylabel(r'Contrast')
+        ax.set_xlabel('Radial distance (mas)')
+
 
 def sliding_percentile(x, y, dx, percentile=50, smooth=True):
     res = np.zeros(len(y))
@@ -3115,7 +4464,7 @@ def sliding_percentile(x, y, dx, percentile=50, smooth=True):
 
 def _dpfit_leastsqFit(func, x, params, y, err=None, fitOnly=None, verbose=False,
                         doNotFit=[], epsfcn=1e-8, ftol=1e-5, fullOutput=True,
-                        normalizedUncer=True, follow=None):
+                        normalizedUncer=True, follow=None, corrSpec=0.0):
     """
     - params is a Dict containing the first guess.
 
@@ -3162,7 +4511,8 @@ def _dpfit_leastsqFit(func, x, params, y, err=None, fitOnly=None, verbose=False,
             fitOnly = list(filter(lambda x: x not in doNotFit, params.keys()))
         else:
             fitOnly = params.keys()
-        fitOnly.sort() # makes some display nicer
+        # fitOnly.sort() # makes some display nicer
+        fitOnly = sorted(fitOnly) ### Alex (python3 syntax changes)
 
     # -- build fitted parameters vector:
     pfit = [params[k] for k in fitOnly]
@@ -3207,9 +4557,8 @@ def _dpfit_leastsqFit(func, x, params, y, err=None, fitOnly=None, verbose=False,
         # -- actual fit, using leastsq
         plsq, cov, info, mesg, ier = \
                   scipy.optimize.leastsq(_dpfit_fitFunc, pfit,
-                        args=(fitOnly,x,y,err,func,pfix,verbose,follow,),
-                        full_output=True, epsfcn=epsfcn, ftol=ftol,
-                        maxfev=1000,)
+                        args=(fitOnly, x, y, err, func, pfix, verbose, follow, corrSpec),
+                        full_output=True, epsfcn=epsfcn, ftol=ftol, maxfev=1000)
 
     # -- best fit -> agregate to pfix
     for i,k in enumerate(fitOnly):
@@ -3217,15 +4566,34 @@ def _dpfit_leastsqFit(func, x, params, y, err=None, fitOnly=None, verbose=False,
 
     # -- reduced chi2
     model = func(x,pfix)
-    tmp = _dpfit_fitFunc(plsq, fitOnly, x, y, err, func, pfix)
+    tmp = _dpfit_fitFunc(plsq, fitOnly, x, y, err, func, pfix, corrSpec=corrSpec)
     try:
         chi2 = (np.array(tmp)**2).sum()
     except:
         chi2 = 0.0
         for x in tmp:
             chi2+=np.sum(x**2)
-    reducedChi2 = chi2/float(np.sum([1 if np.isscalar(i) else
-                                     len(i) for i in tmp])-len(pfit)+1)
+    # reducedChi2 = chi2/float(np.sum([1 if np.isscalar(i) else
+    #                                  len(i) for i in tmp])-len(pfit)+1)
+    ### Alex
+    # Count valid measurements, excluding flagged channels
+    nvalid = 0
+    for obs in x:
+        meas = np.asarray(obs[-2])
+        errors = np.asarray(obs[-1])
+
+        valid = (
+            np.isfinite(meas) &
+            np.isfinite(errors) &
+            (errors > 0)
+        )
+        nvalid += np.count_nonzero(valid)
+
+    ndof = nvalid - len(pfit)
+    reducedChi2 = chi2 / ndof if ndof > 0 else np.nan
+
+
+    
     if not np.isscalar(reducedChi2):
         reducedChi2 = np.mean(reducedChi2)
     # -- uncertainties:
@@ -3241,7 +4609,6 @@ def _dpfit_leastsqFit(func, x, params, y, err=None, fitOnly=None, verbose=False,
                 uncer[k]= np.sqrt(np.abs(np.diag(cov)[i]))
                 if normalizedUncer:
                     uncer[k] *= np.sqrt(reducedChi2)
-
     if verbose:
         print('-'*30)
         print('REDUCED CHI2=', reducedChi2)
@@ -3322,14 +4689,14 @@ def _dpfit_leastsqFit(func, x, params, y, err=None, fitOnly=None, verbose=False,
             cord = None
         pfix={'best':pfix, 'uncer':uncer,
               'chi2':reducedChi2, 'model':model,
-              'fitOnly':fitOnly, 'info':info,
+              'fitOnly':fitOnly, 'info':info, 'mesg':mesg,
               'cov':cov, 'cor':cor, 'covd':covd, 'cord':cord,
               'x':x, 'y':y, 'err':err #
               }
     return pfix
 
 def _dpfit_fitFunc(pfit, pfitKeys, x, y, err=None, func=None, pfix=None,
-                verbose=False, follow=None):
+                verbose=False, follow=None, corrSpec=0.0):
     """
     interface to leastsq from scipy:
     - x,y,err are the data to fit: f(x) = y +- err
@@ -3351,12 +4718,69 @@ def _dpfit_fitFunc(pfit, pfitKeys, x, y, err=None, func=None, pfix=None,
         err = np.ones(np.array(y).shape)
 
     # -- compute residuals
+    # if type(y)==np.ndarray and type(err)==np.ndarray:
+    #     # -- assumes y and err are a numpy array
+    #     y = np.array(y)
+    #     res = (np.abs(func(x,params)-y)/err).flatten()
+    #     # -- avoid NaN! -> make them 0's
+    #     res = np.nan_to_num(res)
     if type(y)==np.ndarray and type(err)==np.ndarray:
-        # -- assumes y and err are a numpy array
-        y = np.array(y)
-        res = (np.abs(func(x,params)-y)/err).flatten()
-        # -- avoid NaN! -> make them 0's
-        res = np.nan_to_num(res)
+        y = np.asarray(y)
+        model = np.asarray(func(x, params))
+
+        if corrSpec == 0:
+            # Original CANDID behaviour
+            # Independent errors, excluding invalid measurements
+            valid = (np.isfinite(y) &np.isfinite(model) &np.isfinite(err) &(err > 0))
+            res = np.zeros(y.shape, dtype=float)
+            np.divide(np.abs(model-y),err,out=res,where=valid)
+            res = res.flatten()
+
+        else:
+            # Fast AR(1) spectral correlation whitening
+            if not (0.0 <= corrSpec < 1.0):
+                raise ValueError("corrSpec must be in [0,1)")
+
+            diff = (model - y).flatten()
+            errors = np.asarray(err).flatten()
+
+            res = np.zeros(len(diff), dtype=float)
+            offset = 0
+
+            for obs in x:
+                shape = np.asarray(obs[-2]).shape
+                n = int(np.prod(shape))
+
+                d = diff[offset:offset+n].reshape(-1, shape[-1])
+                e = errors[offset:offset+n].reshape(-1, shape[-1])
+                r = res[offset:offset+n].reshape(-1, shape[-1])
+
+                for k in range(len(d)):
+                    valid = (
+                        np.isfinite(d[k]) &
+                        np.isfinite(e[k]) &
+                        (e[k] > 0)
+                    )
+
+                    idx = np.flatnonzero(valid)
+                    if len(idx) == 0:
+                        continue
+
+                    z = d[k, idx] / e[k, idx]
+
+                    # First valid channel
+                    r[k, idx[0]] = z[0]
+
+                    # Remaining channels, accounting for gaps
+                    if len(idx) > 1:
+                        a = corrSpec ** np.diff(idx)
+                        r[k, idx[1:]] = (z[1:] - a * z[:-1]) / np.sqrt(1.0 - a**2)
+
+                offset += n
+
+            if offset != len(diff):
+                raise ValueError("Inconsistent residual dimensions")
+
     else:
         # much slower: this time assumes y (and the result from func) is
         # a list of things, each convertible in np.array
@@ -3559,5 +4983,15 @@ def _estimateCorrelation(data, errors, model):
         chi2 = _chi2
         n+=1
     #print('%5.2f : ERR=%5.3f SYS=%5.3f STA=%5.3f %2d'%(chi2, np.mean(errors),
-    #                                                   sys, np.sqrt(np.mean(errors**2)-sys**2), n))
-    return sys/np.mean(errors)
+    #sys, np.sqrt(np.mean(errors**2)-sys**2), n))
+    return sys/np.mean(errors)  
+
+### Alex def format_coord(x, y):
+    col = round(x)
+    row = round(y)
+    nrows, ncols = X.shape
+    if 0 <= col < ncols and 0 <= row < nrows:
+        z = X[row, col]
+        return f'x={x:1.4f}, y={y:1.4f}, z={z:1.4f}'
+    else:
+        return f'x={x:1.4f}, y={y:1.4f}'
